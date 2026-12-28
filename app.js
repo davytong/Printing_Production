@@ -16,6 +16,58 @@ const getVal = (id, fallback) => {
 };
 const sanitize = (str) => String(str || "").replace(/[<>"'&]/g, "").trim();
 const isPositiveInt = (v) => Number.isInteger(v) && v > 0;
+function normalizeMaterial(raw) {
+  const clean = sanitize(raw);
+  if (!clean) return "WF 80g";
+  if (clean.toUpperCase() === "WF") return "WF 80g";
+  if (/^\d+\s*G$/i.test(clean)) return `WF ${clean.replace(/\s+/g, "").toLowerCase()}`;
+  const m = clean.match(/^(WF|MT|GL)\s*(\d+)\s*G$/i);
+  if (m) return `${m[1].toUpperCase()} ${m[2]}g`;
+  return clean;
+}
+function getBaseMaterial(mat) {
+  const upper = String(mat || "WF").trim().toUpperCase();
+  if (upper.startsWith("MT")) return "MT";
+  if (upper.startsWith("GL")) return "GL";
+  return "WF";
+}
+const renderGroupBadge = (group) => {
+  const clean = sanitize(group);
+  return clean ? `<span class="badge group-badge">${clean}</span>` : '<span class="text-muted">—</span>';
+};
+function groupBooksByFaculty(books) {
+  const hasGroups = books.some((b) => sanitize(b.group));
+  if (!hasGroups) {
+    return [{ name: "", label: "", books }];
+  }
+  const map = new Map();
+  books.forEach((b) => {
+    const name = sanitize(b.group);
+    if (!map.has(name)) map.set(name, []);
+    map.get(name).push(b);
+  });
+  const sections = [];
+  let idx = 1;
+  for (const [name, items] of map.entries()) {
+    if (!name) continue;
+    const label = /^\d+[\.\)]\s+/.test(name) ? name : `${idx}. ${name}`;
+    sections.push({ name, label, books: items });
+    idx++;
+  }
+  if (map.has("")) {
+    sections.push({ name: "", label: `${idx}. Other / Unassigned`, books: map.get("") });
+  }
+  return sections;
+}
+function renderFacultySectionRow(label, colCount, bookCount, totalQty) {
+  return `<tr class="faculty-section-row"><td colspan="${colCount}" class="text-start"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><span>${sanitize(label)}</span><span class="faculty-section-meta">${bookCount} book${bookCount > 1 ? "s" : ""} · Qty ${fmtInt(totalQty)}</span></div></td></tr>`;
+}
+function updateGroupDatalist(listId, groups) {
+  const el = document.getElementById(listId);
+  if (!el) return;
+  const unique = [...new Set(groups.map((g) => sanitize(g)).filter(Boolean))];
+  el.innerHTML = unique.map((g) => `<option value="${g}"></option>`).join("");
+}
 
 // ====================================================
 // FILE IMPORT ENGINE (CSV, TXT, XLSX/XLS)
@@ -117,19 +169,68 @@ const FileImporter = {
     if (rows.length === 0) return { header: null, dataRows: rows };
     const first = rows[0];
     const numericCount = first.filter((c) => !isNaN(Number(c)) && String(c).trim() !== "").length;
-    // If less than half the columns are numeric, treat as header
-    if (numericCount < first.length / 2) {
+    // Data rows always have at least 2 numeric columns (Pages and Qty); treat rows with fewer as headers
+    if (numericCount < 2) {
       return { header: first, dataRows: rows.slice(1) };
     }
     return { header: null, dataRows: rows };
   },
 
   /**
+   * Map column indexes from header names when available, falling back to positional order.
+   */
+  mapColumns(header, type) {
+    const defaults = type === "cost"
+      ? { title: 0, pages: 1, qty: 2, paper: 3, material: 4, group: 5, machine: -1, binding: -1 }
+      : type === "mixed"
+        ? { title: 0, pages: 1, qty: 2, material: 3, binding: 4, paper: 5, machine: 6, group: 7 }
+        : { title: 0, pages: 1, qty: 2, material: 3, binding: 4, group: 5, machine: -1, paper: -1 };
+    if (!header || !header.length) return defaults;
+
+    const norm = header.map((h) => String(h || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim());
+    const find = (patterns) => norm.findIndex((h) => patterns.some((p) => h === p || h.includes(p)));
+
+    const mapped = {
+      group: find(["faculty", "group", "department", "dept", "category", "section", "separation"]),
+      title: find(["book title", "title", "book name", "book", "subject", "name"]),
+      pages: find(["final pg", "pages", "page", "pg"]),
+      qty: find(["quantity", "qty", "copies", "count"]),
+      paper: (type === "cost" || type === "mixed") ? find(["paper size", "paper", "size"]) : -1,
+      material: find(["material", "mat"]),
+      binding: (type === "production" || type === "mixed") ? find(["binding", "bind"]) : -1,
+      machine: type === "mixed" ? find(["machine", "press", "method", "print method", "print type"]) : -1
+    };
+
+    if (mapped.pages >= 0 && mapped.qty >= 0) {
+      return mapped;
+    }
+    return defaults;
+  },
+
+  /**
+   * Detect a section-header row in an Excel/CSV sheet (e.g. "1. Faculty of Business Administration")
+   * where a single text label is present and Pages / Qty cells are blank.
+   */
+  extractSectionHeader(row, cols) {
+    const nonEmpty = row.map((c) => String(c ?? "").trim()).filter(Boolean);
+    if (nonEmpty.length === 0) return null;
+    const pagesRaw = cols.pages >= 0 ? String(row[cols.pages] ?? "").trim() : "";
+    const qtyRaw = cols.qty >= 0 ? String(row[cols.qty] ?? "").trim() : "";
+    if (!pagesRaw && !qtyRaw && nonEmpty.length <= 2) {
+      const label = nonEmpty.find((v) => isNaN(Number(v))) || nonEmpty[0];
+      return sanitize(label);
+    }
+    return null;
+  },
+
+  /**
    * Validate rows for Cost Calculator import
-   * Expected columns: Title, Pages, Qty, Paper(A4/A3), Material(WF/MT)
+   * Expected columns: Title, Pages, Qty, Paper(A4/A3), Material(WF/MT), Faculty/Group(optional)
+   * Also supports header-based mapping and section-header rows (e.g. "1. Faculty of Business Administration").
    */
   validateCost(rows) {
     const { header, dataRows } = this.detectHeader(rows);
+    const cols = this.mapColumns(header, "cost");
     const valid = [], errors = [], warnings = [];
     const validPapers = ["A4", "A3"];
     const validMaterials = ["WF", "MT"];
@@ -139,27 +240,38 @@ const FileImporter = {
       return { valid, errors, warnings, header };
     }
 
+    let currentGroup = "";
     dataRows.forEach((row, i) => {
       const lineNum = i + (header ? 2 : 1);
+      const sectionLabel = this.extractSectionHeader(row, cols);
+      if (sectionLabel) {
+        currentGroup = sectionLabel;
+        return;
+      }
       if (row.length < 3) {
         errors.push(`Row ${lineNum}: Need at least 3 columns (Title, Pages, Qty). Found ${row.length}`);
         return;
       }
 
-      const title = sanitize(row[0]) || `Book ${i + 1}`;
-      const pages = parseInt(row[1]);
-      const qty = parseInt(row[2]);
-      const paper = row[3] ? String(row[3]).toUpperCase().trim() : "A4";
-      const material = row[4] ? String(row[4]).toUpperCase().trim() : "WF";
+      const explicitGroup = cols.group >= 0 ? sanitize(row[cols.group]) : "";
+      const group = explicitGroup || currentGroup;
+      const title = (cols.title >= 0 ? sanitize(row[cols.title]) : "") || `Book ${i + 1}`;
+      const pagesRaw = cols.pages >= 0 ? row[cols.pages] : "";
+      const qtyRaw = cols.qty >= 0 ? row[cols.qty] : "";
+      const pages = parseInt(pagesRaw);
+      const qty = parseInt(qtyRaw);
+      const paperRaw = cols.paper >= 0 ? row[cols.paper] : "";
+      const matRaw = cols.material >= 0 ? row[cols.material] : "";
+      const paper = paperRaw ? String(paperRaw).toUpperCase().trim() : "A4";
+      const material = normalizeMaterial(matRaw);
 
-      if (!isPositiveInt(pages)) { errors.push(`Row ${lineNum}: Pages "${row[1]}" must be a positive number`); return; }
-      if (!isPositiveInt(qty)) { errors.push(`Row ${lineNum}: Qty "${row[2]}" must be a positive number`); return; }
-      if (!validPapers.includes(paper)) { errors.push(`Row ${lineNum}: Paper "${row[3]}" must be A4 or A3`); return; }
-      if (!validMaterials.includes(material)) { errors.push(`Row ${lineNum}: Material "${row[4]}" must be WF or MT`); return; }
+      if (!isPositiveInt(pages)) { errors.push(`Row ${lineNum}: Pages "${pagesRaw}" must be a positive number`); return; }
+      if (!isPositiveInt(qty)) { errors.push(`Row ${lineNum}: Qty "${qtyRaw}" must be a positive number`); return; }
+      if (!validPapers.includes(paper)) { errors.push(`Row ${lineNum}: Paper "${paperRaw}" must be A4 or A3`); return; }
       if (pages > 5000) { warnings.push(`Row ${lineNum}: High page count (${pages})`); }
       if (qty > 1000000) { warnings.push(`Row ${lineNum}: High quantity (${qty})`); }
 
-      valid.push({ title, pages, qty, paper, material });
+      valid.push({ group, title, pages, qty, paper, material });
     });
 
     return { valid, errors, warnings, header };
@@ -167,10 +279,12 @@ const FileImporter = {
 
   /**
    * Validate rows for Production Calculator import
-   * Expected columns: Title, Pages, Qty, Material(WF/MT/GL), Binding(Perfect/Staple)
+   * Expected columns: Title, Pages, Qty, Material(WF/MT/GL), Binding(Perfect/Staple), Faculty/Group(optional)
+   * Also supports header-based mapping and section-header rows (e.g. "1. Faculty of Business Administration").
    */
   validateProduction(rows) {
     const { header, dataRows } = this.detectHeader(rows);
+    const cols = this.mapColumns(header, "production");
     const valid = [], errors = [], warnings = [];
     const validMaterials = ["WF", "MT", "GL"];
     const validBindings = ["PERFECT", "STAPLE"];
@@ -180,40 +294,121 @@ const FileImporter = {
       return { valid, errors, warnings, header };
     }
 
+    let currentGroup = "";
     dataRows.forEach((row, i) => {
       const lineNum = i + (header ? 2 : 1);
+      const sectionLabel = this.extractSectionHeader(row, cols);
+      if (sectionLabel) {
+        currentGroup = sectionLabel;
+        return;
+      }
       if (row.length < 3) {
         errors.push(`Row ${lineNum}: Need at least 3 columns (Title, Pages, Qty). Found ${row.length}`);
         return;
       }
 
-      const title = sanitize(row[0]) || `Book ${i + 1}`;
-      const pages = parseInt(row[1]);
-      const qty = parseInt(row[2]);
-      const material = row[3] ? String(row[3]).toUpperCase().trim() : "WF";
-      const binding = row[4] ? String(row[4]).toUpperCase().trim() : "PERFECT";
+      const explicitGroup = cols.group >= 0 ? sanitize(row[cols.group]) : "";
+      const group = explicitGroup || currentGroup;
+      const title = (cols.title >= 0 ? sanitize(row[cols.title]) : "") || `Book ${i + 1}`;
+      const pagesRaw = cols.pages >= 0 ? row[cols.pages] : "";
+      const qtyRaw = cols.qty >= 0 ? row[cols.qty] : "";
+      const pages = parseInt(pagesRaw);
+      const qty = parseInt(qtyRaw);
+      const matRaw = cols.material >= 0 ? row[cols.material] : "";
+      const bindRaw = cols.binding >= 0 ? row[cols.binding] : "";
+      const material = normalizeMaterial(matRaw);
+      const binding = bindRaw ? String(bindRaw).toUpperCase().trim() : "PERFECT";
 
-      if (!isPositiveInt(pages)) { errors.push(`Row ${lineNum}: Pages "${row[1]}" must be a positive number`); return; }
+      if (!isPositiveInt(pages)) { errors.push(`Row ${lineNum}: Pages "${pagesRaw}" must be a positive number`); return; }
       if (pages < 4) { errors.push(`Row ${lineNum}: Pages must be at least 4`); return; }
-      if (!isPositiveInt(qty)) { errors.push(`Row ${lineNum}: Qty "${row[2]}" must be a positive number`); return; }
-      if (!validMaterials.includes(material)) { errors.push(`Row ${lineNum}: Material "${row[3]}" must be WF, MT, or GL`); return; }
-      if (!validBindings.includes(binding)) { errors.push(`Row ${lineNum}: Binding "${row[4]}" must be Perfect or Staple`); return; }
+      if (!isPositiveInt(qty)) { errors.push(`Row ${lineNum}: Qty "${qtyRaw}" must be a positive number`); return; }
+      if (!validBindings.includes(binding)) { errors.push(`Row ${lineNum}: Binding "${bindRaw}" must be Perfect or Staple`); return; }
 
       // Binding page validation - auto-round (add blank pages)
       if (binding === "PERFECT" && pages % 8 !== 0) {
         const fixed = Math.ceil(pages / 8) * 8;
         warnings.push(`Row ${lineNum}: "${title}" - ${pages}pg → ${fixed}pg (+${fixed - pages} blank for Perfect Binding)`);
-        valid.push({ title, pages: fixed, qty, material, binding: binding.charAt(0) + binding.slice(1).toLowerCase() });
+        valid.push({ group, title, pages: fixed, qty, material, binding: binding.charAt(0) + binding.slice(1).toLowerCase() });
         return;
       }
       if (binding === "STAPLE" && pages % 4 !== 0) {
         const fixed = Math.ceil(pages / 4) * 4;
         warnings.push(`Row ${lineNum}: "${title}" - ${pages}pg → ${fixed}pg (+${fixed - pages} blank for Staple Binding)`);
-        valid.push({ title, pages: fixed, qty, material, binding: binding.charAt(0) + binding.slice(1).toLowerCase() });
+        valid.push({ group, title, pages: fixed, qty, material, binding: binding.charAt(0) + binding.slice(1).toLowerCase() });
         return;
       }
 
-      valid.push({ title, pages, qty, material, binding: binding.charAt(0) + binding.slice(1).toLowerCase() });
+      valid.push({ group, title, pages, qty, material, binding: binding.charAt(0) + binding.slice(1).toLowerCase() });
+    });
+
+    return { valid, errors, warnings, header };
+  },
+
+  /**
+   * Validate rows for Mixed (Digital + Offset) import
+   * Auto-assigns Offset if qty >= threshold, otherwise Digital (unless Machine column specifies Offset/Digital).
+   */
+  validateMixed(rows, threshold = 200) {
+    const { header, dataRows } = this.detectHeader(rows);
+    const cols = this.mapColumns(header, "mixed");
+    const valid = [], errors = [], warnings = [];
+    const validPapers = ["A4", "A3"];
+    const validMaterials = ["WF", "MT", "GL"];
+    const validBindings = ["PERFECT", "STAPLE"];
+
+    if (dataRows.length === 0) {
+      errors.push("No data rows found in file");
+      return { valid, errors, warnings, header };
+    }
+
+    let currentGroup = "";
+    dataRows.forEach((row, i) => {
+      const lineNum = i + (header ? 2 : 1);
+      const sectionLabel = this.extractSectionHeader(row, cols);
+      if (sectionLabel) {
+        currentGroup = sectionLabel;
+        return;
+      }
+      if (row.length < 3) {
+        errors.push(`Row ${lineNum}: Need at least 3 columns (Title, Pages, Qty). Found ${row.length}`);
+        return;
+      }
+
+      const explicitGroup = cols.group >= 0 ? sanitize(row[cols.group]) : "";
+      const group = explicitGroup || currentGroup;
+      const title = (cols.title >= 0 ? sanitize(row[cols.title]) : "") || `Book ${i + 1}`;
+      const pagesRaw = cols.pages >= 0 ? row[cols.pages] : "";
+      const qtyRaw = cols.qty >= 0 ? row[cols.qty] : "";
+      const pages = parseInt(pagesRaw);
+      const qty = parseInt(qtyRaw);
+      const matRaw = cols.material >= 0 ? row[cols.material] : "";
+      const bindRaw = cols.binding >= 0 ? row[cols.binding] : "";
+      const paperRaw = cols.paper >= 0 ? row[cols.paper] : "";
+      const machRaw = cols.machine >= 0 ? String(row[cols.machine] || "").trim().toUpperCase() : "";
+
+      const material = normalizeMaterial(matRaw);
+      const binding = bindRaw ? String(bindRaw).toUpperCase().trim() : "PERFECT";
+      const paper = paperRaw ? String(paperRaw).toUpperCase().trim() : "A4";
+      let machine = qty >= threshold ? "Offset" : "Digital";
+      if (machRaw.startsWith("OFF")) machine = "Offset";
+      else if (machRaw.startsWith("DIG")) machine = "Digital";
+
+      if (!isPositiveInt(pages)) { errors.push(`Row ${lineNum}: Pages "${pagesRaw}" must be a positive number`); return; }
+      if (machine === "Offset" && pages < 4) { errors.push(`Row ${lineNum}: Offset pages must be at least 4`); return; }
+      if (!isPositiveInt(qty)) { errors.push(`Row ${lineNum}: Qty "${qtyRaw}" must be a positive number`); return; }
+      if (!validBindings.includes(binding)) { errors.push(`Row ${lineNum}: Binding "${bindRaw}" must be Perfect or Staple`); return; }
+      if (!validPapers.includes(paper)) { errors.push(`Row ${lineNum}: Paper "${paperRaw}" must be A4 or A3`); return; }
+
+      valid.push({
+        group,
+        title,
+        pages,
+        qty,
+        machine,
+        paper,
+        material,
+        binding: binding.charAt(0) + binding.slice(1).toLowerCase()
+      });
     });
 
     return { valid, errors, warnings, header };
@@ -239,9 +434,28 @@ function showImportHelp(type) {
           <tr><td>C</td><td>Quantity</td><td>Yes</td></tr>
           <tr><td>D</td><td>Paper (A4 or A3)</td><td>No, default: A4</td></tr>
           <tr><td>E</td><td>Material (WF or MT)</td><td>No, default: WF</td></tr>
+          <tr><td>F</td><td>Faculty / Group (e.g. Faculty of IT)</td><td>No, optional</td></tr>
         </tbody>
       </table>
-      <p class="small text-muted">Example: <code>Math Grade 7, 120, 500, A4, WF</code></p>`;
+      <p class="small text-muted">Tip: If your file has a header row (e.g. <code>Faculty, Title, Pages, Qty</code>), columns are matched automatically in any order.<br>Example: <code>Math Grade 7, 120, 500, A4, WF, Faculty of Science</code></p>`;
+  } else if (type === "mixed") {
+    html = `
+      <h6>Mixed (Digital + Offset) Import Format</h6>
+      <p class="small">Accepts <b>.csv</b>, <b>.txt</b>, <b>.xlsx</b>, <b>.xls</b></p>
+      <table class="table table-sm table-bordered small">
+        <thead class="table-light"><tr><th>Column</th><th>Description</th><th>Required</th></tr></thead>
+        <tbody>
+          <tr><td>Title</td><td>Book Title</td><td>Yes</td></tr>
+          <tr><td>Pages</td><td>Pages per book</td><td>Yes</td></tr>
+          <tr><td>Qty</td><td>Quantity</td><td>Yes</td></tr>
+          <tr><td>Material</td><td>WF / MT / GL (default: WF)</td><td>No</td></tr>
+          <tr><td>Binding</td><td>Perfect / Staple (default: Perfect)</td><td>No</td></tr>
+          <tr><td>Paper</td><td>A4 / A3 for Digital (default: A4)</td><td>No</td></tr>
+          <tr><td>Machine</td><td>Offset / Digital (auto-assigned by Qty threshold if omitted)</td><td>No</td></tr>
+          <tr><td>Faculty</td><td>Faculty / Group column OR section-header rows</td><td>No</td></tr>
+        </tbody>
+      </table>
+      <p class="small text-muted">Tip: Books without a Machine column are auto-assigned using your <b>Offset if Qty ≥</b> threshold (editable per book after import).</p>`;
   } else {
     html = `
       <h6>Production Calculator Import Format</h6>
@@ -254,9 +468,11 @@ function showImportHelp(type) {
           <tr><td>C</td><td>Quantity</td><td>Yes</td></tr>
           <tr><td>D</td><td>Material (WF/MT/GL)</td><td>No, default: WF</td></tr>
           <tr><td>E</td><td>Binding (Perfect/Staple)</td><td>No, default: Perfect</td></tr>
+          <tr><td>F</td><td>Faculty / Group (e.g. Faculty of Law)</td><td>No, optional</td></tr>
         </tbody>
       </table>
-      <p class="small text-muted">Perfect Binding: pages must be divisible by 8<br>
+      <p class="small text-muted">Tip: If your file has a header row (e.g. <code>Faculty, Title, Pages, Qty, Material, Binding</code>), columns are matched automatically in any order.<br>
+      Perfect Binding: pages auto-adjusted to multiple of 8<br>
       Staple: pages auto-adjusted to multiple of 4</p>`;
   }
 
@@ -292,19 +508,25 @@ function showImportPreview(validData, errors, warnings, type, headers) {
   let bodyHtml = "";
 
   if (type === "cost") {
-    headHtml += "<th>#</th><th>Title</th><th>Pages</th><th>Qty</th><th>Paper</th><th>Material</th></tr>";
+    headHtml += "<th>#</th><th class='text-start'>Faculty / Group</th><th class='text-start'>Title</th><th>Pages</th><th>Qty</th><th>Paper</th><th>Material</th></tr>";
     validData.forEach((d, i) => {
-      bodyHtml += `<tr><td>${i + 1}</td><td>${d.title}</td><td>${d.pages}</td><td>${fmtInt(d.qty)}</td><td>${d.paper}</td><td>${d.material}</td></tr>`;
+      bodyHtml += `<tr><td>${i + 1}</td><td class="text-start">${renderGroupBadge(d.group)}</td><td class="text-start">${d.title}</td><td>${d.pages}</td><td>${fmtInt(d.qty)}</td><td>${d.paper}</td><td>${d.material}</td></tr>`;
+    });
+  } else if (type === "mixed") {
+    headHtml += "<th>#</th><th class='text-start'>Faculty / Group</th><th class='text-start'>Title</th><th>Pages</th><th>Qty</th><th>Machine</th><th>Mat</th><th>Bind</th></tr>";
+    validData.forEach((d, i) => {
+      const mBadge = d.machine === "Offset" ? '<span class="badge bg-primary">Offset</span>' : '<span class="badge bg-success">Digital</span>';
+      bodyHtml += `<tr><td>${i + 1}</td><td class="text-start">${renderGroupBadge(d.group)}</td><td class="text-start">${d.title}</td><td>${d.pages}</td><td>${fmtInt(d.qty)}</td><td>${mBadge}</td><td>${d.material}</td><td>${d.binding}</td></tr>`;
     });
   } else {
-    headHtml += "<th>#</th><th>Title</th><th>Pages</th><th>Qty</th><th>Material</th><th>Binding</th></tr>";
+    headHtml += "<th>#</th><th class='text-start'>Faculty / Group</th><th class='text-start'>Title</th><th>Pages</th><th>Qty</th><th>Material</th><th>Binding</th></tr>";
     validData.forEach((d, i) => {
-      bodyHtml += `<tr><td>${i + 1}</td><td>${d.title}</td><td>${d.pages}</td><td>${fmtInt(d.qty)}</td><td>${d.material}</td><td>${d.binding}</td></tr>`;
+      bodyHtml += `<tr><td>${i + 1}</td><td class="text-start">${renderGroupBadge(d.group)}</td><td class="text-start">${d.title}</td><td>${d.pages}</td><td>${fmtInt(d.qty)}</td><td>${d.material}</td><td>${d.binding}</td></tr>`;
     });
   }
 
   headEl.innerHTML = headHtml;
-  bodyEl.innerHTML = bodyHtml || '<tr><td colspan="6" class="text-muted">No valid rows</td></tr>';
+  bodyEl.innerHTML = bodyHtml || '<tr><td colspan="7" class="text-muted">No valid rows</td></tr>';
   summaryEl.textContent = `${validData.length} valid row(s) ready to import`;
 
   // Store pending import
@@ -326,6 +548,8 @@ document.getElementById("confirmImportBtn").addEventListener("click", function (
     executeCostImport(data);
   } else if (type === "production") {
     executeProductionImport(data);
+  } else if (type === "mixed") {
+    executeMixedImport(data);
   }
 
   bootstrap.Modal.getInstance(document.getElementById("importPreviewModal")).hide();
@@ -369,6 +593,7 @@ function executeCostImport(data) {
   createBookTable(data.length);
 
   data.forEach((item, i) => {
+    $(`#costGroup${i + 1}`).val(item.group || "");
     $(`#costTitle${i + 1}`).val(item.title || "");
     $(`#costPages${i + 1}`).val(item.pages);
     $(`#costQty${i + 1}`).val(item.qty);
@@ -387,6 +612,7 @@ function executeProductionImport(data) {
 
   data.forEach((item) => {
     const row = createProdRow();
+    row.querySelector(".prod-group").value = item.group || "";
     row.querySelector(".prod-title").value = item.title;
     row.querySelector(".prod-pages").value = item.pages;
     row.querySelector(".prod-qty").value = item.qty;
@@ -403,27 +629,28 @@ function createProdRow() {
   const div = document.createElement("div");
   div.className = "book-row row align-items-center g-1 g-md-2";
   div.innerHTML = `
-    <div class="col-12 col-sm-6 col-md-3 mb-1">
-      <input class="form-control form-control-sm prod-title" placeholder="Book Title">
+    <div class="col-12 col-sm-6 col-lg-2 mb-1">
+      <input class="form-control form-control-sm prod-group" list="prodGroupList" placeholder="Faculty / Group" aria-label="Faculty or Group">
     </div>
-    <div class="col-4 col-sm-3 col-md-2 mb-1">
-      <input class="form-control form-control-sm prod-pages" type="number" placeholder="Pages" min="4" inputmode="numeric">
+    <div class="col-12 col-sm-6 col-lg-3 mb-1">
+      <input class="form-control form-control-sm prod-title" placeholder="Book Title" aria-label="Book Title">
     </div>
-    <div class="col-4 col-sm-3 col-md-2 mb-1">
-      <input class="form-control form-control-sm prod-qty" type="number" placeholder="Qty" min="1" inputmode="numeric">
+    <div class="col-6 col-sm-3 col-lg-1 mb-1">
+      <input class="form-control form-control-sm prod-pages" type="number" placeholder="Pages" min="4" inputmode="numeric" aria-label="Pages">
     </div>
-    <div class="col-4 col-sm-3 col-md-2 mb-1">
-      <select class="form-select form-select-sm prod-material">
-        <option value="WF">WF</option><option value="MT">MT</option><option value="GL">GL</option>
-      </select>
+    <div class="col-6 col-sm-3 col-lg-2 mb-1">
+      <input class="form-control form-control-sm prod-qty" type="number" placeholder="Qty" min="1" inputmode="numeric" aria-label="Quantity">
     </div>
-    <div class="col-8 col-sm-4 col-md-2 mb-1">
-      <select class="form-select form-select-sm prod-binding">
+    <div class="col-5 col-sm-2 col-lg-1 mb-1">
+      <input class="form-control form-control-sm prod-material" list="matOptions" value="WF 80g" placeholder="WF 80g" aria-label="Material">
+    </div>
+    <div class="col-5 col-sm-3 col-lg-2 mb-1">
+      <select class="form-select form-select-sm prod-binding" aria-label="Binding">
         <option value="Perfect">Perfect</option><option value="Staple">Staple</option>
       </select>
     </div>
-    <div class="col-4 col-sm-2 col-md-1 mb-1 text-end">
-      <button class="btn btn-outline-danger btn-sm removeRow" title="Remove"><i class="fa fa-trash"></i></button>
+    <div class="col-2 col-sm-1 col-lg-1 mb-1 text-end">
+      <button class="btn btn-outline-danger btn-sm removeRow" title="Remove" aria-label="Remove book"><i class="fa fa-trash"></i></button>
     </div>
   `;
   return div;
@@ -473,13 +700,14 @@ $("#showCostPricing").on("change", function () {
 
 function costBookRow(i) {
   return `<div class="book-row row align-items-center g-1 g-md-2" id="costCard${i}">
-    <div class="col-12 col-sm-6 col-md-3 mb-1"><input id="costTitle${i}" class="form-control form-control-sm calc-input" placeholder="Book Title" aria-label="Book Title"></div>
-    <div class="col-6 col-sm-3 col-md-2 mb-1"><input id="costPages${i}" class="form-control form-control-sm calc-input" type="number" min="1" step="1" placeholder="Pages" aria-label="Pages" inputmode="numeric"></div>
-    <div class="col-6 col-sm-3 col-md-2 mb-1"><input id="costQty${i}" class="form-control form-control-sm calc-input" type="number" min="1" step="1" placeholder="Qty" aria-label="Quantity" inputmode="numeric"></div>
-    <div class="col-4 col-sm-3 col-md-1 mb-1"><select id="costPaper${i}" class="form-select form-select-sm calc-input" aria-label="Paper Size"><option>A4</option><option>A3</option></select></div>
-    <div class="col-3 col-sm-3 col-md-1 mb-1"><select id="costMaterial${i}" class="form-select form-select-sm calc-input" aria-label="Material"><option>WF</option><option>MT</option></select></div>
-    <div class="col-3 col-sm-4 col-md-2 mb-1"><select id="costBinding${i}" class="form-select form-select-sm calc-input" aria-label="Binding"><option>Perfect</option><option>Staple</option></select></div>
-    <div class="col-2 col-sm-2 col-md-1 mb-1 text-end"><button class="btn btn-outline-danger btn-sm removeCostRow" title="Remove" aria-label="Remove book"><i class="fa fa-trash"></i></button></div>
+    <div class="col-12 col-sm-6 col-lg-2 mb-1"><input id="costGroup${i}" class="form-control form-control-sm calc-input cost-group" list="costGroupList" placeholder="Faculty / Group" aria-label="Faculty or Group"></div>
+    <div class="col-12 col-sm-6 col-lg-2 mb-1"><input id="costTitle${i}" class="form-control form-control-sm calc-input" placeholder="Book Title" aria-label="Book Title"></div>
+    <div class="col-6 col-sm-3 col-lg-1 mb-1"><input id="costPages${i}" class="form-control form-control-sm calc-input" type="number" min="1" step="1" placeholder="Pages" aria-label="Pages" inputmode="numeric"></div>
+    <div class="col-6 col-sm-3 col-lg-2 mb-1"><input id="costQty${i}" class="form-control form-control-sm calc-input" type="number" min="1" step="1" placeholder="Qty" aria-label="Quantity" inputmode="numeric"></div>
+    <div class="col-4 col-sm-2 col-lg-1 mb-1"><select id="costPaper${i}" class="form-select form-select-sm calc-input" aria-label="Paper Size"><option>A4</option><option>A3</option></select></div>
+    <div class="col-3 col-sm-2 col-lg-1 mb-1"><input id="costMaterial${i}" class="form-control form-control-sm calc-input" list="matOptions" value="WF 80g" placeholder="WF 80g" aria-label="Material"></div>
+    <div class="col-3 col-sm-1 col-lg-2 mb-1"><select id="costBinding${i}" class="form-select form-select-sm calc-input" aria-label="Binding"><option>Perfect</option><option>Staple</option></select></div>
+    <div class="col-2 col-sm-1 col-lg-1 mb-1 text-end"><button class="btn btn-outline-danger btn-sm removeCostRow" title="Remove" aria-label="Remove book"><i class="fa fa-trash"></i></button></div>
   </div>`;
 }
 
@@ -524,13 +752,17 @@ function calculateCostBooks(saveHistory = false) {
   let totalBooksQty = 0, totalCost = 0, totalCoverSheets = 0, totalDigitalSheets = 0;
   let sheetsWF = 0, sheetsMT = 0, sheetsA3 = 0;
   let bookRows = [];
+  const enteredGroups = [];
 
   for (let i = 1; i <= n; i++) {
+    const group = sanitize($(`#costGroup${i}`).val());
+    if (group) enteredGroups.push(group);
     const title = $(`#costTitle${i}`).val() || `Book ${i}`;
     const pages = parseInt($(`#costPages${i}`).val()) || 0;
     const qty = parseInt($(`#costQty${i}`).val()) || 0;
     const paper = $(`#costPaper${i}`).val();
-    const material = $(`#costMaterial${i}`).val();
+    const material = normalizeMaterial($(`#costMaterial${i}`).val());
+    const baseMat = getBaseMaterial(material);
     const binding = $(`#costBinding${i}`).val() || (paper === "A4" ? "Perfect" : "Staple");
 
     if (pages <= 0 || qty <= 0) continue;
@@ -548,20 +780,29 @@ function calculateCostBooks(saveHistory = false) {
     totalCoverSheets += qty;
     totalDigitalSheets += totalSheetsBook; // Count physical sheets for either paper size.
 
-    if (paper === "A4" && material === "WF") sheetsWF += totalSheetsBook;
-    if (paper === "A4" && material === "MT") sheetsMT += totalSheetsBook;
+    if (paper === "A4" && baseMat === "WF") sheetsWF += totalSheetsBook;
+    if (paper === "A4" && baseMat !== "WF") sheetsMT += totalSheetsBook;
     if (paper === "A3") sheetsA3 += totalSheetsBook;
 
-    bookRows.push({ title, pages, qty, paper, material, binding, pricePerBook, sheets: totalSheetsBook, idx: i });
+    bookRows.push({ group, title, pages, qty, paper, material, binding, pricePerBook, sheets: totalSheetsBook, idx: i });
   }
+  updateGroupDatalist("costGroupList", enteredGroups);
 
-  bookRows.forEach((b, i) => {
-    $(`#costCard${b.idx}`).toggleClass("expensive", b.pricePerBook > 50);
-    $("#resultBody").append(`<tr>
-      <td>${i + 1}</td><td class="text-start">${sanitize(b.title)}</td><td>${fmtInt(b.pages)}</td><td>${fmtInt(b.qty)}</td>
-      <td>${b.paper}</td><td>${b.material}</td><td>${b.binding}</td>
-      <td style="color:#27ae60;font-weight:700">${fmtInt(b.sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}<td style="background:#eaf6ff;color:#2980b9;font-weight:700">${roundUpHalfDay(b.sheets / getCostCapacity())}</td>
-    </tr>`);
+  const costColCount = costPricingVisible() ? 10 : 9;
+  const costSections = groupBooksByFaculty(bookRows);
+  costSections.forEach((section) => {
+    if (section.label) {
+      const sectionQty = section.books.reduce((s, b) => s + b.qty, 0);
+      $("#resultBody").append(renderFacultySectionRow(section.label, costColCount, section.books.length, sectionQty));
+    }
+    section.books.forEach((b, i) => {
+      $(`#costCard${b.idx}`).toggleClass("expensive", b.pricePerBook > 50);
+      $("#resultBody").append(`<tr>
+        <td>${i + 1}</td><td class="text-start"><strong>${sanitize(b.title)}</strong></td><td>${fmtInt(b.pages)}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td>
+        <td><span class="badge mat-pill">${b.paper}</span></td><td><span class="badge mat-pill">${b.material}</span></td><td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
+        <td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}<td style="background:#f0fdf4;color:#15803d;font-weight:700">${roundUpHalfDay(b.sheets / getCostCapacity())}</td>
+      </tr>`);
+    });
   });
 
   const packsWF = sheetsWF > 0 ? Math.ceil(sheetsWF / COST.PACK_WF_A4) : 0;
@@ -590,12 +831,13 @@ function calculateCostBooks(saveHistory = false) {
 
   const startDate = document.getElementById("costStartDate").value;
   const holidays = document.getElementById("costHolidays").value.split(/[,\s]+/).filter(Boolean);
-  const schedule = calcFinishDate(totalDays, startDate, holidays);
-  window._costData = {books: bookRows, capacity, extraDays, startDate, holidays, totalDays, finishDate: schedule.finishDate};
+  const workSunday = Boolean(document.getElementById("costWorkSunday")?.checked);
+  const schedule = calcFinishDate(totalDays, startDate, holidays, workSunday);
+  window._costData = {books: bookRows, capacity, extraDays, startDate, holidays, workSunday, totalDays, finishDate: schedule.finishDate};
   $("#costSpeedBadge").text(`${fmtInt(capacity)} Sheets/Day`);
   $("#costFinishDate").text(`${startDate} → ${schedule.finishDate}`);
   $("#costMaterialBreakdown").html(digitalPaperBadges(bookRows));
-  $("#costDetailFoot").html(`<tr class="table-light fw-bold"><td colspan="3">TOTAL</td><td>${fmtInt(totalBooksQty)}</td><td colspan="3"></td><td>${fmtInt(totalDigitalSheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(totalCost)}</td>` : ""}<td>${totalDays}</td></tr>`);
+  $("#costDetailFoot").html(`<tr class="total-row"><td colspan="3" class="text-end">TOTAL</td><td>${fmtInt(totalBooksQty)}</td><td>—</td><td>—</td><td>—</td><td>${fmtInt(totalDigitalSheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(totalCost)}</td>` : ""}<td class="total-days-digital">${totalDays}</td></tr>`);
   $(".cost-pricing-column").toggle(costPricingVisible());
   $("#resultArea").show();
   $("#btnExportExcel, #costPrint").toggle(bookRows.length > 0);
@@ -615,8 +857,11 @@ function saveCostHistory(n, totalBooksQty, totalCost, totalDays, bookRows) {
     totalBooksQty,
     totalCost,
     totalDays,
-    settings: Object.fromEntries(["costDailyCapacity", "costExtraDays", "costStartDate", "costHolidays"].map(id => [id, document.getElementById(id).value])),
-    bookRows: bookRows.map((b) => ({ title: b.title, pages: b.pages, qty: b.qty, paper: b.paper, material: b.material, binding: b.binding }))
+    settings: {
+      ...Object.fromEntries(["costDailyCapacity", "costExtraDays", "costStartDate", "costHolidays"].map(id => [id, document.getElementById(id).value])),
+      costWorkSunday: Boolean(document.getElementById("costWorkSunday")?.checked)
+    },
+    bookRows: bookRows.map((b) => ({ group: b.group || "", title: b.title, pages: b.pages, qty: b.qty, paper: b.paper, material: b.material, binding: b.binding }))
   };
   const signature = JSON.stringify({settings: entry.settings, bookRows: entry.bookRows});
   if (costHistory[0]?.signature === signature) return;
@@ -657,6 +902,7 @@ $("#historyCards").on("click", ".history-card", function () {
   $("#numBooks").val(h.books);
   createBookTable(h.books);
   h.bookRows.forEach((b, i) => {
+    $(`#costGroup${i + 1}`).val(b.group || "");
     $(`#costTitle${i + 1}`).val(b.title || "");
     $(`#costPages${i + 1}`).val(b.pages);
     $(`#costQty${i + 1}`).val(b.qty);
@@ -664,12 +910,17 @@ $("#historyCards").on("click", ".history-card", function () {
     $(`#costMaterial${i + 1}`).val(b.material);
     $(`#costBinding${i + 1}`).val(b.binding || (b.paper === "A3" ? "Staple" : "Perfect"));
   });
-  if (h.settings) Object.entries(h.settings).forEach(([id, value]) => $(`#${id}`).val(value));
+  if (h.settings) Object.entries(h.settings).forEach(([id, value]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (el.type === "checkbox") el.checked = Boolean(value);
+    else $(`#${id}`).val(value);
+  });
   calculateCostBooks(false);
   $("#historyArea").hide();
 });
 
-$(document).on("input change", ".calc-input, #costDailyCapacity, #costDailySlider, #costExtraDays, #costStartDate, #costHolidays", function () {
+$(document).on("input change", ".calc-input, #costDailyCapacity, #costDailySlider, #costExtraDays, #costStartDate, #costHolidays, #costWorkSunday", function () {
   if (this.id === "costDailyCapacity") $("#costDailySlider").val($(this).val());
   if (this.id === "costDailySlider") $("#costDailyCapacity").val($(this).val());
   calculateCostBooks(false);
@@ -693,15 +944,34 @@ $("#btnExportExcel").on("click", function () {
   data.push(["Work Days", window._costData.totalDays]);
   data.push(["Start Date", window._costData.startDate]);
   data.push(["Finish Date", window._costData.finishDate]);
-  data.push(costPricingVisible() ? ["#", "Title", "Pages", "Qty", "Paper", "Material", "Binding", "Price/Book", "Sheets", "Days"] : ["#", "Title", "Pages", "Qty", "Paper", "Material", "Binding", "Sheets", "Days"]);
-  bookRows.forEach((b, i) => {
-    data.push(costPricingVisible() ? [i + 1, b.title, b.pages, b.qty, b.paper, b.material, b.binding, Number(b.pricePerBook.toFixed(2)), b.sheets, roundUpHalfDay(b.sheets / window._costData.capacity)] : [i + 1, b.title, b.pages, b.qty, b.paper, b.material, b.binding, b.sheets, roundUpHalfDay(b.sheets / window._costData.capacity)]);
+  const showPrice = costPricingVisible();
+  const colCount = showPrice ? 10 : 9;
+  const merges = [];
+  data.push(showPrice
+    ? ["#", "Title", "Pages", "Qty", "Paper", "Material", "Binding", "Sheets", "Price/Book", "Days"]
+    : ["#", "Title", "Pages", "Qty", "Paper", "Material", "Binding", "Sheets", "Days"]);
+  groupBooksByFaculty(bookRows).forEach((section) => {
+    if (section.label) {
+      const rowIdx = data.length;
+      data.push([section.label]);
+      merges.push({ s: { r: rowIdx, c: 0 }, e: { r: rowIdx, c: colCount - 1 } });
+    }
+    section.books.forEach((b, i) => {
+      const days = roundUpHalfDay(b.sheets / window._costData.capacity);
+      data.push(showPrice
+        ? [i + 1, b.title, b.pages, b.qty, b.paper, b.material, b.binding, b.sheets, Number(b.pricePerBook.toFixed(2)), days]
+        : [i + 1, b.title, b.pages, b.qty, b.paper, b.material, b.binding, b.sheets, days]);
+    });
   });
-  data.push([]);
-  if (costPricingVisible()) data.push(["", "", "", "", "", "", "Total Cost:", Number(totalCost.toFixed(2))]);
+  const totalQtyExport = bookRows.reduce((s, b) => s + b.qty, 0);
+  const totalSheetsExport = bookRows.reduce((s, b) => s + b.sheets, 0);
+  data.push(showPrice
+    ? ["", "TOTAL", "", totalQtyExport, "", "", "", totalSheetsExport, Number(totalCost.toFixed(2)), window._costData.totalDays]
+    : ["", "TOTAL", "", totalQtyExport, "", "", "", totalSheetsExport, window._costData.totalDays]);
 
   const ws = XLSX.utils.aoa_to_sheet(data);
-  ws["!cols"] = [{ wch: 4 }, { wch: 20 }, { wch: 8 }, { wch: 10 }, { wch: 6 }, { wch: 8 }, { wch: 10 }, { wch: 10 }];
+  if (merges.length) ws["!merges"] = merges;
+  ws["!cols"] = [{ wch: 5 }, { wch: 28 }, { wch: 8 }, { wch: 10 }, { wch: 7 }, { wch: 8 }, { wch: 10 }, { wch: 10 }, { wch: 11 }, { wch: 8 }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "Calculation");
   XLSX.writeFile(wb, "print_job_" + new Date().toISOString().split("T")[0] + ".xlsx");
@@ -782,7 +1052,7 @@ function removeHoliday(index) {
  * @param {number} workDays - number of working days needed
  * @returns {{ finishDate: string, calendarDays: number }}
  */
-function calcFinishDate(workDays, startStr = document.getElementById("prodStartDate").value, holidays = prodHolidays) {
+function calcFinishDate(workDays, startStr = document.getElementById("prodStartDate").value, holidays = prodHolidays, workSunday = Boolean(document.getElementById("prodWorkSunday")?.checked)) {
   const start = startStr ? new Date(startStr) : new Date();
   let current = new Date(start);
   let counted = 0;
@@ -791,8 +1061,8 @@ function calcFinishDate(workDays, startStr = document.getElementById("prodStartD
     current.setDate(current.getDate() + 1);
     const day = current.getDay(); // 0=Sunday
     const dateStr = current.toISOString().split("T")[0];
-    // Skip Sunday and holidays
-    if (day === 0) continue;
+    // Skip Sunday (unless Sunday OT is enabled) and holidays
+    if (day === 0 && !workSunday) continue;
     if (holidays.includes(dateStr)) continue;
     counted++;
   }
@@ -844,17 +1114,23 @@ function runProductionCalc(saveHistory = false) {
 
   const rows = document.querySelectorAll("#bookContainer .book-row");
   let processedCount = 0;
+  const enteredGroups = [];
+  const processedBooks = [];
 
   rows.forEach((row, index) => {
     row.classList.remove("error-row");
 
+    const groupEl = row.querySelector(".prod-group");
+    const group = sanitize(groupEl ? groupEl.value : "");
+    if (group) enteredGroups.push(group);
     const titleInput = row.querySelector(".prod-title").value;
     const title = sanitize(titleInput) || "Book " + (index + 1);
     const pagesInput = row.querySelector(".prod-pages");
     let pages = parseInt(pagesInput.value) || 0;
     const originalPages = pages;
     const qty = parseInt(row.querySelector(".prod-qty").value) || 0;
-    const material = (row.querySelector(".prod-material") ? row.querySelector(".prod-material").value : "WF") || "WF";
+    const material = normalizeMaterial(row.querySelector(".prod-material") ? row.querySelector(".prod-material").value : "WF 80g");
+    const baseMat = getBaseMaterial(material);
     const binding = row.querySelector(".prod-binding").value;
 
     if (pages === 0 && qty === 0) return; // Skip empty rows
@@ -902,7 +1178,7 @@ function runProductionCalc(saveHistory = false) {
     const plateCount = forms * 8;
 
     totalInsideA2 += insideA2;
-    materialSheets[material] = (materialSheets[material] || 0) + insideA2;
+    materialSheets[baseMat] = (materialSheets[baseMat] || 0) + insideA2;
     totalCTP += plateCount;
 
     if (binding === "Perfect") {
@@ -921,24 +1197,28 @@ function runProductionCalc(saveHistory = false) {
     totalQty += qty;
 
     processedCount++;
-    const tr = document.createElement("tr");
-    tr.dataset.originalPages = originalPages;
-    tr.dataset.finalPages = pages;
-    tr.dataset.addedPages = pages - originalPages;
-    tr.innerHTML = `
-      <td>${processedCount}</td>
-      <td class="text-start text-truncate" style="max-width:180px"><strong>${title}</strong></td>
-      <td>${pages.toLocaleString("en-US")}${pages > originalPages ? `<br><small class="text-warning-emphasis">${originalPages} original + ${pages - originalPages} blank</small>` : ""}</td>
-      <td style="color:#2980b9; font-weight:600;">${qty.toLocaleString("en-US")}</td>
-      <td><span class="badge bg-secondary">${material}</span></td>
-      <td><span class="badge ${binding === "Perfect" ? "bg-primary" : "bg-info"}">${binding}</span></td>
-      <td style="color:#8e44ad;">${forms.toLocaleString("en-US")}</td>
-      <td style="color:#27ae60; font-weight:600;">${insideA2.toLocaleString("en-US")}</td>
-      <td style="color:#c0392b;">${plateCount.toLocaleString("en-US")}</td>
-      <td style="background:#eaf6ff; color:#2980b9; font-weight:700;">${daysForBook.toLocaleString("en-US")}</td>
-    `;
-    detailTable.appendChild(tr);
+    processedBooks.push({
+      group,
+      title,
+      pages: pages.toLocaleString("en-US"),
+      originalPages,
+      finalPages: pages,
+      addedPages: pages - originalPages,
+      qty: qty.toLocaleString("en-US"),
+      material,
+      binding,
+      forms: forms.toLocaleString("en-US"),
+      a2: insideA2.toLocaleString("en-US"),
+      plates: plateCount.toLocaleString("en-US"),
+      days: daysForBook.toLocaleString("en-US"),
+      rawQty: qty,
+      rawForms: forms,
+      rawA2: insideA2,
+      rawPlates: plateCount,
+      rawDays: daysForBook
+    });
   });
+  updateGroupDatalist("prodGroupList", enteredGroups);
 
   if (hasError) {
     Swal.fire("Validation Errors", errorMessages.join("<br>"), "error");
@@ -952,12 +1232,46 @@ function runProductionCalc(saveHistory = false) {
     : "").toggle(notices.length > 0);
 
   if (processedCount === 0) {
-    detailTable.innerHTML = '<tr><td colspan="10" class="text-muted">Please enter book data above</td></tr>';
+    detailTable.innerHTML = '<tr><td colspan="9" class="text-muted">Please enter book data above</td></tr>';
     window._prodData = null;
     $("#prodPrint, #prodExportExcel").hide();
     $("#prodDetailFoot").hide();
     return;
   }
+
+  // Render Job Breakdown grouped by Faculty / Group with full-width section headers
+  const prodSections = groupBooksByFaculty(processedBooks);
+  const orderedBooks = [];
+  prodSections.forEach((section) => {
+    if (section.label) {
+      const sectionQty = section.books.reduce((s, b) => s + b.rawQty, 0);
+      const headerTr = document.createElement("tr");
+      headerTr.className = "faculty-section-row";
+      headerTr.innerHTML = `<td colspan="9" class="text-start"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><span>${sanitize(section.label)}</span><span class="faculty-section-meta">${section.books.length} book${section.books.length > 1 ? "s" : ""} · Qty ${fmtInt(sectionQty)}</span></div></td>`;
+      detailTable.appendChild(headerTr);
+    }
+    section.books.forEach((b, idxInGroup) => {
+      b.num = String(idxInGroup + 1);
+      orderedBooks.push(b);
+      const tr = document.createElement("tr");
+      tr.dataset.group = b.group;
+      tr.dataset.originalPages = b.originalPages;
+      tr.dataset.finalPages = b.finalPages;
+      tr.dataset.addedPages = b.addedPages;
+      tr.innerHTML = `
+        <td>${idxInGroup + 1}</td>
+        <td class="text-start text-truncate" style="max-width:260px"><strong>${b.title}</strong></td>
+        <td>${b.pages}${b.addedPages > 0 ? `<div class="blank-pg-note">+${b.addedPages} blank</div>` : ""}</td>
+        <td style="color:#2563eb; font-weight:700;">${b.qty}</td>
+        <td><span class="badge mat-pill">${b.material}</span></td>
+        <td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
+        <td style="color:#7e22ce; font-weight:700;">${b.forms}</td>
+        <td style="color:#dc2626;">${b.plates}</td>
+        <td style="background:#eff6ff; color:#1d4ed8; font-weight:700;">${b.days}</td>
+      `;
+      detailTable.appendChild(tr);
+    });
+  });
 
   // Show footer totals
   totalDaysAll = roundUpHalfDay(totalForms / formsPerDay);
@@ -965,8 +1279,9 @@ function runProductionCalc(saveHistory = false) {
   // Add extra days (buffer/maintenance/other)
   totalDaysAll += extraDays;
   
-  // Calculate finish date (skip Sundays + holidays)
-  const schedule = calcFinishDate(totalDaysAll);
+  // Calculate finish date (skip Sundays unless Sunday OT + holidays)
+  const workSunday = Boolean(document.getElementById("prodWorkSunday")?.checked);
+  const schedule = calcFinishDate(totalDaysAll, undefined, prodHolidays, workSunday);
   
   $("#prodDetailFoot").show();
   $("#prodTotalQty2").text(totalQty.toLocaleString("en-US"));
@@ -1028,7 +1343,7 @@ function runProductionCalc(saveHistory = false) {
 
   // Store for export/print
   window._prodData = {
-    books: [],
+    books: orderedBooks,
     totalBooks: processedCount, totalQty,
     totalForms, totalInsideA2, totalCTP, totalDaysAll,
     insidePack, coverPackNeed, ink, alu, powder, blanket,
@@ -1041,34 +1356,9 @@ function runProductionCalc(saveHistory = false) {
     coverSheetsA3: coverA3WithWaste, coverPackSize: coverPack,
     startDate,
     finishDate: schedule.finishDate, calendarDays: schedule.calendarDays,
-    holidays: prodHolidays.length
+    holidays: prodHolidays.length,
+    workSunday
   };
-  // Collect book details from table
-  detailTable.querySelectorAll("tr").forEach((tr) => {
-    const cells = tr.querySelectorAll("td");
-    if (cells.length >= 10) {
-      window._prodData.books.push({
-        num: cells[0].textContent,
-        title: cells[1].textContent,
-        pages: Number(tr.dataset.finalPages).toLocaleString("en-US"),
-        originalPages: Number(tr.dataset.originalPages),
-        finalPages: Number(tr.dataset.finalPages),
-        addedPages: Number(tr.dataset.addedPages),
-        qty: cells[3].textContent,
-        material: cells[4].textContent,
-        binding: cells[5].textContent,
-        forms: cells[6].textContent,
-        a2: cells[7].textContent,
-        plates: cells[8].textContent,
-        days: cells[9].textContent,
-        rawQty: parseInt(cells[3].textContent.replace(/,/g, "")) || 0,
-        rawForms: parseInt(cells[6].textContent.replace(/,/g, "")) || 0,
-        rawA2: parseInt(cells[7].textContent.replace(/,/g, "")) || 0,
-        rawPlates: parseInt(cells[8].textContent.replace(/,/g, "")) || 0,
-        rawDays: parseFloat(cells[9].textContent.replace(/,/g, "")) || 0
-      });
-    }
-  });
 
   $("#prodPrint").show();
   $("#prodExportExcel").show();
@@ -1080,9 +1370,13 @@ const productionSettingIds = ["prodFormsPerDay", "prodWaste", "prodBlanketLife",
 function saveProductionHistory(data) {
   const entry = {
     timestamp: new Date().toLocaleString(),
-    settings: Object.fromEntries(productionSettingIds.map(id => [id, document.getElementById(id).value])),
+    settings: {
+      ...Object.fromEntries(productionSettingIds.map(id => [id, document.getElementById(id).value])),
+      prodWorkSunday: Boolean(document.getElementById("prodWorkSunday")?.checked)
+    },
     holidays: [...prodHolidays],
     books: data.books.map(book => ({
+      group: book.group || "",
       title: book.title,
       pages: book.originalPages,
       qty: book.rawQty,
@@ -1118,12 +1412,14 @@ $("#prodHistoryCards").on("click", ".history-card", function () {
   const entry = prodHistory[$(this).data("index")];
   if (!entry) return;
   productionSettingIds.forEach(id => { if (entry.settings?.[id] !== undefined) $(`#${id}`).val(entry.settings[id]); });
+  if (document.getElementById("prodWorkSunday")) document.getElementById("prodWorkSunday").checked = Boolean(entry.settings?.prodWorkSunday);
   prodHolidays = Array.isArray(entry.holidays) ? [...entry.holidays] : [];
   renderHolidayTags();
   const container = document.getElementById("bookContainer");
   container.innerHTML = "";
   (entry.books || []).forEach(book => {
     const row = createProdRow();
+    row.querySelector(".prod-group").value = book.group || "";
     row.querySelector(".prod-title").value = book.title || "";
     row.querySelector(".prod-pages").value = book.pages;
     row.querySelector(".prod-qty").value = book.qty;
@@ -1150,7 +1446,7 @@ updateSpeedBadge();
 $("#prodCalculate").on("click", () => runProductionCalc(true));
 
 // Auto-calculate & update speed badge dynamically whenever any input changes
-$(document).on("input change keyup", "#bookContainer input, #bookContainer select, #prodSettings input, #prodFormsPerDay, #prodWaste, #prodBlanketLife, #prodWfPack, #prodMtPack, #prodGlPack, #prodCoverPack, #prodInkCap, #prodAluCap, #prodPowderCap, #prodGlueCap, #prodLamCap, #prodStapleCap, #prodExtraDays, #prodStartDate", function () {
+$(document).on("input change keyup", "#bookContainer input, #bookContainer select, #prodSettings input, #prodFormsPerDay, #prodWaste, #prodBlanketLife, #prodWfPack, #prodMtPack, #prodGlPack, #prodCoverPack, #prodInkCap, #prodAluCap, #prodPowderCap, #prodGlueCap, #prodLamCap, #prodStapleCap, #prodExtraDays, #prodStartDate, #prodWorkSunday", function () {
   updateSpeedBadge();
   clearTimeout(window._prodCalcTimer);
   window._prodCalcTimer = setTimeout(function () {
@@ -1193,10 +1489,18 @@ $("#prodExportExcel").on("click", function () {
   data.push([]);
 
   // Job Breakdown
+  const merges = [];
   data.push(["JOB BREAKDOWN"]);
   data.push(["#", "Title", "Pages", "Qty", "Material", "Binding", "Child", "A2 Sheets", "Plates", "Days", "Original Pages", "Blank Pages Added"]);
-  d.books.forEach((b) => {
-    data.push([b.num, b.title, b.pages, b.qty, b.material, b.binding, b.forms, b.a2, b.plates, b.days, b.originalPages, b.addedPages]);
+  groupBooksByFaculty(d.books).forEach((section) => {
+    if (section.label) {
+      const rowIdx = data.length;
+      data.push([section.label]);
+      merges.push({ s: { r: rowIdx, c: 0 }, e: { r: rowIdx, c: 11 } });
+    }
+    section.books.forEach((b, idxInGroup) => {
+      data.push([idxInGroup + 1, b.title, b.pages, b.qty, b.material, b.binding, b.forms, b.a2, b.plates, b.days, b.originalPages, b.addedPages]);
+    });
   });
   data.push(["", "TOTAL", "", d.totalQty, "", "", d.totalForms, d.totalInsideA2, d.totalCTP, d.totalDaysAll]);
   data.push([]);
@@ -1207,8 +1511,9 @@ $("#prodExportExcel").on("click", function () {
   data.push([d.ink, d.alu, d.powder, d.blanket, d.totalGlue, d.totalLaminate, d.totalStaple]);
 
   const ws = XLSX.utils.aoa_to_sheet(data);
+  if (merges.length) ws["!merges"] = merges;
   ws["!cols"] = [
-    { wch: 5 }, { wch: 22 }, { wch: 10 }, { wch: 10 }, { wch: 8 }, { wch: 10 },
+    { wch: 5 }, { wch: 28 }, { wch: 10 }, { wch: 10 }, { wch: 8 }, { wch: 10 },
     { wch: 8 }, { wch: 12 }, { wch: 8 }, { wch: 6 }
   ];
   const wb = XLSX.utils.book_new();
@@ -1219,13 +1524,15 @@ $("#prodExportExcel").on("click", function () {
 // ====================================================
 // PRODUCTION: CUSTOM PRINT & SELECTION
 // ====================================================
-$("#prodPrint, #costPrint").on("click", function () {
+$("#prodPrint, #costPrint, #mixedPrint").on("click", function () {
   const digital = this.id === "costPrint";
-  window._printMachine = digital ? "digital" : "offset";
-  const d = digital ? window._costData : window._prodData;
+  const mixed = this.id === "mixedPrint";
+  window._printMachine = mixed ? "mixed" : digital ? "digital" : "offset";
+  const d = mixed ? window._mixedData : digital ? window._costData : window._prodData;
   $("#optConsumables").closest(".col-6").toggle(!digital);
   $("label[for='optSummary']").text("Summary Cards");
-  if (!d || !d.books || !d.books.length) {
+  const allBooks = mixed ? (d ? [...d.offsetBooks, ...d.digitalBooks] : []) : (d?.books || []);
+  if (!d || !allBooks.length) {
     if (typeof Swal !== "undefined") {
       Swal.fire({ icon: "warning", title: "No Data", text: "Please calculate production before printing." });
     } else {
@@ -1234,16 +1541,54 @@ $("#prodPrint, #costPrint").on("click", function () {
     return;
   }
 
+  // Populate Machine quick filter chips for Mixed mode
+  if (mixed) {
+    $("#printMachineFilters").html(`
+      <span class="small text-muted me-1 align-self-center">Press:</span>
+      <button type="button" class="btn btn-outline-dark btn-xs py-0 px-2 print-machine-filter active" data-machine="__ALL__">All (Combined)</button>
+      ${d.offsetBooks.length ? `<button type="button" class="btn btn-outline-primary btn-xs py-0 px-2 print-machine-filter" data-machine="Offset">Offset Only (${d.offsetBooks.length})</button>` : ""}
+      ${d.digitalBooks.length ? `<button type="button" class="btn btn-outline-success btn-xs py-0 px-2 print-machine-filter" data-machine="Digital">Digital Only (${d.digitalBooks.length})</button>` : ""}
+    `).show();
+  } else {
+    $("#printMachineFilters").html("").hide();
+  }
+
+  // Populate Faculty / Group quick filter chips if any book has a group
+  const uniqueGroups = [...new Set(allBooks.map((b) => sanitize(b.group)).filter(Boolean))];
+  const hasUngrouped = allBooks.some((b) => !sanitize(b.group));
+  if (uniqueGroups.length > 0) {
+    let chipHtml = '<span class="small text-muted me-1 align-self-center">By Faculty:</span>';
+    chipHtml += '<button type="button" class="btn btn-outline-primary btn-xs py-0 px-2 print-group-filter active" data-group="__ALL__">All</button>';
+    uniqueGroups.forEach((g) => {
+      chipHtml += `<button type="button" class="btn btn-outline-primary btn-xs py-0 px-2 print-group-filter" data-group="${g}">${g}</button>`;
+    });
+    if (hasUngrouped) {
+      chipHtml += '<button type="button" class="btn btn-outline-secondary btn-xs py-0 px-2 print-group-filter" data-group="">No Group</button>';
+    }
+    $("#printGroupFilters").html(chipHtml).show();
+  } else {
+    $("#printGroupFilters").html("").hide();
+  }
+
   // Populate book checkboxes
   let bookHtml = "";
-  d.books.forEach((b, i) => {
+  allBooks.forEach((b, i) => {
+    const grp = sanitize(b.group);
+    const grpTag = grp ? `<span class="badge group-badge me-1">${grp}</span>` : "";
+    const mTag = mixed ? `<span class="badge ${b.machine === "Offset" ? "bg-primary" : "bg-success"} me-1">${b.machine}</span>` : "";
+    const metric = (digital || b.machine === "Digital") ? fmtInt(b.sheets) + " Sheets" : b.forms + " Child";
     bookHtml += `
       <div class="form-check form-check-inline mb-1">
-        <input class="form-check-input print-book-opt" type="checkbox" id="printBook_${i}" value="${i}" checked>
-        <label class="form-check-label small" for="printBook_${i}">${i + 1}. ${sanitize(b.title) || "Book " + (i + 1)} <span class="badge bg-light text-dark border ms-1">${digital ? fmtInt(b.sheets) + " Sheets" : b.forms + " Child"}</span></label>
+        <input class="form-check-input print-book-opt" type="checkbox" id="printBook_${i}" value="${i}" data-group="${grp}" data-machine="${b.machine || ""}" checked>
+        <label class="form-check-label small" for="printBook_${i}">${i + 1}. ${mTag}${grpTag}${sanitize(b.title) || "Book " + (i + 1)} <span class="badge bg-light text-dark border ms-1">${metric}</span></label>
       </div>`;
   });
   $("#printBookCheckboxes").html(bookHtml);
+
+  // Auto-select sensible print density based on job count
+  const bookCount = allBooks.length;
+  const autoScale = bookCount <= 5 ? "xl" : bookCount <= 10 ? "large" : bookCount <= 16 ? "medium" : "compact";
+  $("#printScaleSelect").val(autoScale);
 
   buildPrintPreview();
   const modalEl = document.getElementById("printPreviewModal");
@@ -1269,20 +1614,51 @@ $(document).on("click", "#clearAllPrintOpts", function () {
   buildPrintPreview();
 });
 
+function applyPrintChipFilters() {
+  const activeMachine = $(".print-machine-filter.active").attr("data-machine") || "__ALL__";
+  const activeGroup = $(".print-group-filter.active").attr("data-group");
+  const filterGroup = activeGroup !== undefined ? activeGroup : "__ALL__";
+  $(".print-book-opt").each(function () {
+    const itemGroup = $(this).attr("data-group") || "";
+    const itemMachine = $(this).attr("data-machine") || "";
+    const matchMachine = activeMachine === "__ALL__" || itemMachine === activeMachine;
+    const matchGroup = filterGroup === "__ALL__" || itemGroup === filterGroup;
+    $(this).prop("checked", matchMachine && matchGroup);
+  });
+  buildPrintPreview();
+}
+
 // Select / Deselect all books
 $(document).on("click", "#selectAllPrintBooks", function (e) {
   e.preventDefault();
   $(".print-book-opt").prop("checked", true);
+  $(".print-group-filter").removeClass("active").filter('[data-group="__ALL__"]').addClass("active");
+  $(".print-machine-filter").removeClass("active").filter('[data-machine="__ALL__"]').addClass("active");
   buildPrintPreview();
 });
 
 $(document).on("click", "#clearAllPrintBooks", function (e) {
   e.preventDefault();
   $(".print-book-opt").prop("checked", false);
+  $(".print-group-filter, .print-machine-filter").removeClass("active");
   buildPrintPreview();
 });
 
+// Quick filter books by Faculty / Group or Press Machine
+$(document).on("click", ".print-group-filter", function () {
+  $(".print-group-filter").removeClass("active");
+  $(this).addClass("active");
+  applyPrintChipFilters();
+});
+
+$(document).on("click", ".print-machine-filter", function () {
+  $(".print-machine-filter").removeClass("active");
+  $(this).addClass("active");
+  applyPrintChipFilters();
+});
+
 function buildPrintPreview() {
+  if (window._printMachine === "mixed") { buildMixedPrintPreview(); return; }
   if (window._printMachine === "digital") { buildDigitalPrintPreview(); return; }
   const d = window._prodData;
   if (!d) return;
@@ -1355,6 +1731,7 @@ function buildPrintPreview() {
           <span><i class="fa-solid fa-calendar-day text-secondary"></i> <b>Work Days:</b> ${dispDays} Days</span>
           <span><i class="fa-solid fa-play text-primary"></i> <b>Start:</b> ${d.startDate || document.getElementById("prodStartDate")?.value || new Date().toISOString().split("T")[0]}</span>
           <span><i class="fa-solid fa-flag-checkered text-success"></i> <b>Finish:</b> ${d.finishDate}</span>
+          ${d.workSunday ? '<span class="badge bg-warning text-dark">Sunday OT</span>' : ""}
         </div>
       </div>`;
   }
@@ -1408,7 +1785,7 @@ function buildPrintPreview() {
   // 4. Job Breakdown Table
   if (showBreakdown) {
     html += `
-      <div class="card p-3 mb-3 border">
+      <div class="card print-flow-card p-3 mb-3 border">
         <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
           <h6 class="fw-bold mb-0"><i class="fa-solid fa-list-check text-primary me-1"></i> Job Breakdown <span class="text-muted fw-normal" style="font-size:12px;">(1 Child = 8pg BOTH sides)</span></h6>
           <div class="d-flex gap-2 align-items-center">
@@ -1428,44 +1805,47 @@ function buildPrintPreview() {
                 <th>Mat</th>
                 <th>Bind</th>
                 <th style="color:#7e22ce;">Child</th>
-                <th style="color:#16a34a;">A2 Sheets</th>
                 <th style="color:#dc2626;">Plates</th>
                 <th style="background:#2563eb; color:#fff;">Days</th>
               </tr>
             </thead>
             <tbody>`;
     if (booksToDisplay.length === 0) {
-      html += `<tr><td colspan="10" class="text-muted py-2">No books selected</td></tr>`;
+      html += `<tr><td colspan="9" class="text-muted py-2">No books selected</td></tr>`;
     } else {
-      booksToDisplay.forEach(b => {
-        html += `
-          <tr>
-            <td>${b.num}</td>
-            <td class="text-start fw-semibold">${b.title}</td>
-            <td>${b.pages}${b.addedPages ? `<br><small>${b.originalPages} original + <b>${b.addedPages} blank</b></small>` : ""}</td>
-            <td style="color:#2563eb; font-weight:700;">${b.qty}</td>
-            <td><span class="badge bg-light text-dark border">${b.material}</span></td>
-            <td><span class="badge ${b.binding === 'Perfect' ? 'bg-primary' : 'bg-info'}">${b.binding}</span></td>
-            <td style="color:#7e22ce; font-weight:700;">${b.forms}</td>
-            <td style="color:#16a34a; font-weight:700;">${b.a2}</td>
-            <td style="color:#dc2626;">${b.plates}</td>
-            <td style="background:#eff6ff; font-weight:700; color:#2563eb;">${b.days}</td>
-          </tr>`;
+      groupBooksByFaculty(booksToDisplay).forEach((section) => {
+        if (section.label) {
+          const sectionQty = section.books.reduce((s, b) => s + (b.rawQty || 0), 0);
+          html += renderFacultySectionRow(section.label, 9, section.books.length, sectionQty);
+        }
+        section.books.forEach((b, idxInGroup) => {
+          html += `
+            <tr>
+              <td>${idxInGroup + 1}</td>
+              <td class="text-start fw-semibold">${b.title}</td>
+              <td>${b.pages}${b.addedPages ? `<div class="blank-pg-note">+${b.addedPages} blank</div>` : ""}</td>
+              <td style="color:#2563eb; font-weight:700;">${b.qty}</td>
+              <td><span class="badge bg-light text-dark border">${b.material}</span></td>
+              <td><span class="badge ${b.binding === 'Perfect' ? 'bg-primary' : 'bg-info'}">${b.binding}</span></td>
+              <td style="color:#7e22ce; font-weight:700;">${b.forms}</td>
+              <td style="color:#dc2626;">${b.plates}</td>
+              <td style="background:#eff6ff; font-weight:700; color:#2563eb;">${b.days}</td>
+            </tr>`;
+        });
       });
     }
     html += `
             </tbody>
             <tfoot>
-              <tr style="background:#1e293b; color:#fff; font-weight:700;">
+              <tr class="total-row">
                 <td colspan="2" class="text-end">TOTAL</td>
                 <td>—</td>
                 <td>${dispQty.toLocaleString("en-US")}</td>
                 <td>—</td>
                 <td>—</td>
                 <td>${dispForms.toLocaleString("en-US")}</td>
-                <td style="color:#4ade80;">${dispA2.toLocaleString("en-US")}</td>
                 <td>${dispPlates.toLocaleString("en-US")}</td>
-                <td style="background:#2563eb;">${dispDays.toLocaleString("en-US")}</td>
+                <td class="total-days-offset">${dispDays.toLocaleString("en-US")}</td>
               </tr>
             </tfoot>
           </table>
@@ -1475,7 +1855,7 @@ function buildPrintPreview() {
 
   const adjustedBooks = booksToDisplay.filter(b => b.addedPages > 0);
   if (adjustedBooks.length) {
-    html += `<div class="card p-3 mb-3 border"><h6 class="fw-bold">Blank Pages Added for Binding</h6><p class="small">Final pages include blank pages required by the selected binding. Confirm their placement in the artwork before printing.</p><table class="table table-bordered small"><thead><tr><th>Book</th><th>Original</th><th>Added blanks</th><th>Final</th></tr></thead><tbody>${adjustedBooks.map(b => `<tr><td>${b.title}</td><td>${b.originalPages}</td><td>+${b.addedPages}</td><td>${b.finalPages}</td></tr>`).join("")}</tbody></table></div>`;
+    html += `<div class="card print-flow-card p-3 mb-3 border"><h6 class="fw-bold">Blank Pages Added for Binding</h6><p class="small">Final pages include blank pages required by the selected binding. Confirm their placement in the artwork before printing.</p><table class="table table-bordered small"><thead><tr><th>Faculty / Group</th><th>Book</th><th>Original</th><th>Added blanks</th><th>Final</th></tr></thead><tbody>${adjustedBooks.map(b => `<tr><td>${renderGroupBadge(b.group)}</td><td>${b.title}</td><td>${b.originalPages}</td><td>+${b.addedPages}</td><td>${b.finalPages}</td></tr>`).join("")}</tbody></table></div>`;
   }
 
   // 5. Consumables
@@ -1544,7 +1924,7 @@ $("#doPrint").on("click", function () {
   <style>
     @page {
       size: A4 portrait;
-      margin: 10mm 12mm 10mm 12mm;
+      margin: 6mm 7mm 6mm 7mm;
     }
     * {
       -webkit-print-color-adjust: exact !important;
@@ -1557,7 +1937,7 @@ $("#doPrint").on("click", function () {
       background: #fff;
       color: #0f172a;
       margin: 0;
-      padding: 6mm 8mm;
+      padding: 4mm 5mm;
       font-size: 13.5px;
       line-height: 1.45;
     }
@@ -1651,13 +2031,37 @@ $("#doPrint").on("click", function () {
       border: 1px solid rgba(0,0,0,0.08) !important;
     }
     .card {
-      border: 2px solid #cbd5e1 !important;
-      border-radius: 10px !important;
-      padding: 16px 18px !important;
-      margin-bottom: 18px !important;
+      border: 1.5px solid #cbd5e1 !important;
+      border-radius: 8px !important;
+      padding: 10px 12px !important;
+      margin-bottom: 12px !important;
       box-shadow: none !important;
       page-break-inside: avoid !important;
       break-inside: avoid !important;
+    }
+    .card.print-flow-card {
+      border: none !important;
+      border-radius: 0 !important;
+      padding: 0 !important;
+      page-break-inside: auto !important;
+      break-inside: auto !important;
+    }
+    .table-responsive {
+      overflow: visible !important;
+    }
+    .table thead {
+      display: table-header-group !important;
+    }
+    .table tfoot {
+      display: table-row-group !important;
+    }
+    .table tr {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+    }
+    .faculty-section-row {
+      page-break-after: avoid !important;
+      break-after: avoid !important;
     }
     .card h6 {
       font-size: 15px !important;
@@ -1697,6 +2101,57 @@ $("#doPrint").on("click", function () {
     .table td .badge {
       font-size: 12px !important;
       padding: 4px 10px !important;
+    }
+    .mat-pill {
+      background: #f8fafc !important;
+      color: #334155 !important;
+      border: 1px solid #cbd5e1 !important;
+      font-weight: 600 !important;
+    }
+    .group-badge {
+      background: #eef2ff !important;
+      color: #3730a3 !important;
+      border: 1px solid #c7d2fe !important;
+      font-weight: 600 !important;
+      white-space: normal !important;
+      text-align: left !important;
+    }
+    .faculty-section-row td {
+      background-color: #dce6f7 !important;
+      color: #0f172a !important;
+      font-weight: 800 !important;
+      font-size: 13.5px !important;
+      padding: 9px 12px !important;
+      border-top: 2px solid #94a3b8 !important;
+      border-bottom: 1.5px solid #cbd5e1 !important;
+    }
+    .faculty-section-meta {
+      font-size: 11.5px !important;
+      font-weight: 600 !important;
+      color: #334155 !important;
+    }
+    .blank-pg-note {
+      font-size: 9px !important;
+      font-weight: 400 !important;
+      color: #94a3b8 !important;
+      line-height: 1.1 !important;
+      margin-top: 1px !important;
+    }
+    .table tfoot tr.total-row td {
+      background: #f1f5f9 !important;
+      color: #0f172a !important;
+      font-weight: 800 !important;
+      border-top: 2px solid #94a3b8 !important;
+    }
+    .table tfoot tr.total-row td.total-days-offset {
+      background: #dbeafe !important;
+      color: #1d4ed8 !important;
+      font-weight: 800 !important;
+    }
+    .table tfoot tr.total-row td.total-days-digital {
+      background: #dcfce7 !important;
+      color: #15803d !important;
+      font-weight: 800 !important;
     }
     .table tfoot tr td {
       font-size: 14px !important;
@@ -1774,23 +2229,58 @@ $("#doPrint").on("click", function () {
     }
   </style>
 </head>
-<body class="print-scale-${scale}">
+<body class="print-scale-${scale === "fit1" ? "compact" : scale}">
   ${content}
+  <script>
+    function autoFitPrintPages() {
+      const container = document.querySelector(".print-container");
+      if (!container) return;
+      // Measure exact A4 printable height (297mm minus 6mm top + 6mm bottom margin = 285mm)
+      const ruler = document.createElement("div");
+      ruler.style.cssText = "position:absolute;visibility:hidden;height:285mm;width:1px;";
+      document.body.appendChild(ruler);
+      const pageH = ruler.offsetHeight || 1077;
+      ruler.remove();
+
+      const h = container.scrollHeight;
+      const mode = "${scale}";
+      if (mode === "fit1") {
+        if (h > pageH) {
+          document.body.style.zoom = Math.max(0.45, (pageH / h) * 0.985).toFixed(4);
+        }
+        return;
+      }
+      // If only a small spillover (<= 30% of a page) lands on a new page, shrink slightly to pull it back cleanly
+      const pages = h / pageH;
+      const whole = Math.floor(pages);
+      const spillover = pages - whole;
+      if (whole >= 1 && spillover > 0.01 && spillover <= 0.30) {
+        const targetZoom = ((whole * pageH) / h) * 0.985;
+        if (targetZoom >= 0.76) {
+          document.body.style.zoom = targetZoom.toFixed(4);
+        }
+      }
+    }
+    window.addEventListener("load", function () {
+      setTimeout(function () {
+        autoFitPrintPages();
+        window.focus();
+        window.print();
+      }, 350);
+    });
+  </script>
 </body>
 </html>`);
   win.document.close();
-  setTimeout(() => {
-    win.focus();
-    win.print();
-  }, 400);
 });
 
 // Digital and offset share the print selection dialog and ticket styling.
 function digitalPaperGroups(books) {
   const groups = new Map();
   books.forEach(b => {
+    const base = getBaseMaterial(b.material);
     const key = `${b.paper}-${b.material}`;
-    const g = groups.get(key) || {label: key, sheets: 0, pack: b.paper === "A3" ? COST.PACK_A3 : b.material === "MT" ? COST.PACK_MT_A4 : COST.PACK_WF_A4};
+    const g = groups.get(key) || {label: key, sheets: 0, pack: b.paper === "A3" ? COST.PACK_A3 : base === "WF" ? COST.PACK_WF_A4 : COST.PACK_MT_A4};
     g.sheets += b.sheets;
     groups.set(key, g);
   });
@@ -1798,7 +2288,11 @@ function digitalPaperGroups(books) {
   return [...groups.values()].map(g=>({...g, packs:Math.ceil(g.sheets/g.pack)}));
 }
 function digitalPaperBadges(books) {
-  return digitalPaperGroups(books).map((g,i)=>`<span class="badge px-2 py-1" style="background:${["#2563eb","#64748b","#334155","#dc2626"][i%4]}">${g.label}: ${fmtInt(g.sheets)} sh (${fmtInt(g.packs)} pk @${fmtInt(g.pack)})</span>`).join("");
+  return digitalPaperGroups(books).map((g, i) => {
+    const icon = g.label === "Cover" ? "fa-box" : "fa-layer-group";
+    const bg = g.label === "Cover" ? "#dc2626" : ["#2563eb", "#64748b", "#334155", "#059669"][i % 4];
+    return `<span class="badge px-2 py-1" style="background:${bg} !important; color:#fff;"><i class="fa-solid ${icon}"></i> ${g.label}: ${fmtInt(g.sheets)} sh (${fmtInt(g.packs)} pk @${fmtInt(g.pack)})</span>`;
+  }).join("");
 }
 function buildDigitalPrintPreview() {
   const d = window._costData;
@@ -1810,7 +2304,7 @@ function buildDigitalPrintPreview() {
   const sheets = books.reduce((n,b)=>n+b.sheets,0);
   const cost = books.reduce((n,b)=>n+b.pricePerBook*b.qty,0);
   const days = books.length ? roundUpHalfDay(sheets/d.capacity)+d.extraDays : 0;
-  const schedule = calcFinishDate(days,d.startDate,d.holidays);
+  const schedule = calcFinishDate(days, d.startDate, d.holidays, Boolean(d.workSunday));
   const groups = digitalPaperGroups(books);
   const cards = [
     ["Books",books.length,"#64748b"], ["Total Qty",fmtInt(qty),"#2563eb"],
@@ -1819,13 +2313,782 @@ function buildDigitalPrintPreview() {
     ["Cover Packs",Math.ceil(qty/COST.COVER_PACK),"#dc2626"], ...(costPricingVisible() ? [["Total Cost",fmtPrice(cost),"#16a085"]] : [])
   ];
   const scale = $("#printScaleSelect").val() || "xl";
-  let html = `<div class="print-container print-scale-${scale}">`;
-  if ($("#optHeader").is(":checked")) html += `<div class="print-header mb-3 pb-2 border-bottom"><h4 class="fw-bold">Digital Production Job Ticket</h4><div class="meta-bar d-flex gap-3 flex-wrap"><span><b>Speed:</b> ${fmtInt(d.capacity)} Sheets/Day</span><span><b>Work Days:</b> ${days}</span><span><b>Extra Days:</b> ${books.length ? d.extraDays : 0}</span><span><b>Start:</b> ${d.startDate}</span><span><b>Finish:</b> ${schedule.finishDate}</span></div></div>`;
-  if ($("#optSummary").is(":checked")) html += `<div class="prod-summary-grid mb-3">${cards.map(([label,value,color])=>`<div class="summary-box" style="background:#f8fafc;border:2px solid ${color}"><div class="tiny-label">${label}</div><h5 style="color:${color}" class="mb-0 fw-bold">${value}</h5></div>`).join("")}</div>`;
+  let html = `<div class="print-container print-scale-${scale === "fit1" ? "compact" : scale}">`;
+  if ($("#optHeader").is(":checked")) html += `
+    <div class="print-header mb-3 pb-2 border-bottom">
+      <div class="d-flex justify-content-between align-items-center mb-1">
+        <div class="text-start">
+          <h4 class="fw-bold mb-1 text-dark"><i class="fa-solid fa-print text-success me-1"></i> Digital Production Job Ticket</h4>
+          <div class="d-flex gap-2 mt-1 flex-wrap">
+            <span class="badge bg-dark px-3 py-1">${books.length} Job${books.length > 1 ? "s" : ""}</span>
+            <span class="badge bg-primary px-3 py-1">${fmtInt(qty)} Total Qty</span>
+            <span class="badge bg-success px-3 py-1">${fmtInt(sheets)} Inside Sheets</span>
+          </div>
+        </div>
+        <div class="text-end" style="font-size: 13.5px; color:#475569;">
+          <div><b>Start Date:</b> <span class="badge bg-primary px-2 py-1">${d.startDate}</span></div>
+          <div class="mt-1"><b>Target Finish:</b> <span class="badge bg-success px-2 py-1">${schedule.finishDate}</span></div>
+        </div>
+      </div>
+      <div class="meta-bar d-flex justify-content-center gap-4 text-muted flex-wrap mt-2 pt-2 border-top" style="font-size: 13px;">
+        <span><i class="fa-solid fa-gauge-high text-success"></i> <b>Speed:</b> ${fmtInt(d.capacity)} Sheets/Day</span>
+        <span><i class="fa-solid fa-calendar-day text-secondary"></i> <b>Work Days:</b> ${days} Days</span>
+        <span><i class="fa-solid fa-play text-primary"></i> <b>Start:</b> ${d.startDate}</span>
+        <span><i class="fa-solid fa-flag-checkered text-success"></i> <b>Finish:</b> ${schedule.finishDate}</span>
+        ${d.workSunday ? '<span class="badge bg-warning text-dark">Sunday OT</span>' : ""}
+      </div>
+    </div>`;
+  if ($("#optSummary").is(":checked")) html += `<div class="prod-summary-grid mb-3">${cards.map(([label,value,color])=>`<div class="summary-box" style="background:#f8fafc;border:2px solid ${color}"><div class="tiny-label" style="color:${color}">${label}</div><h5 style="color:${color}" class="mb-0 fw-bold">${value}</h5></div>`).join("")}</div>`;
   if ($("#optMaterials").is(":checked")) html += `<div class="material-badges-row mb-3">${digitalPaperBadges(books)}</div>`;
-  if ($("#optBreakdown").is(":checked")) html += `<div class="card p-3 mb-3 border"><div class="d-flex justify-content-between mb-2"><h6 class="fw-bold">Job Breakdown</h6><span class="badge bg-primary">${fmtInt(d.capacity)} Sheets/Day</span></div><table class="table table-bordered text-center align-middle"><thead><tr><th>#</th><th>Title</th><th>Pg</th><th>Qty</th><th>Paper</th><th>Mat</th><th>Bind</th><th>Sheets</th>${costPricingVisible() ? "<th>Price/Book</th>" : ""}<th>Days</th></tr></thead><tbody>${books.map((b,i)=>`<tr><td>${i+1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td>${fmtInt(b.qty)}</td><td>${b.paper}</td><td>${b.material}</td><td>${b.binding}</td><td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}<td style="background:#eff6ff;color:#2563eb;font-weight:700">${roundUpHalfDay(b.sheets/d.capacity)}</td></tr>`).join("") || `<tr><td colspan="${costPricingVisible() ? 10 : 9}">No books selected</td></tr>`}</tbody><tfoot><tr class="table-light fw-bold"><td colspan="3">TOTAL</td><td>${fmtInt(qty)}</td><td colspan="3"></td><td>${fmtInt(sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(cost)}</td>` : ""}<td>${days}</td></tr></tfoot></table></div>`;
+  if ($("#optBreakdown").is(":checked")) {
+    const digCols = costPricingVisible() ? 10 : 9;
+    let digBody = "";
+    if (!books.length) {
+      digBody = `<tr><td colspan="${digCols}">No books selected</td></tr>`;
+    } else {
+      groupBooksByFaculty(books).forEach((section) => {
+        if (section.label) {
+          const sectionQty = section.books.reduce((s, b) => s + b.qty, 0);
+          digBody += renderFacultySectionRow(section.label, digCols, section.books.length, sectionQty);
+        }
+        section.books.forEach((b, i) => {
+          digBody += `<tr><td>${i + 1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td><td><span class="badge mat-pill">${b.paper}</span></td><td><span class="badge mat-pill">${b.material}</span></td><td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td><td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}<td style="background:#f0fdf4;color:#15803d;font-weight:700">${roundUpHalfDay(b.sheets / d.capacity)}</td></tr>`;
+        });
+      });
+    }
+    html += `<div class="card print-flow-card p-3 mb-3 border"><div class="d-flex justify-content-between align-items-center mb-2"><h6 class="fw-bold mb-0"><i class="fa-solid fa-list-check text-success me-1"></i> Job Breakdown</h6><div class="d-flex gap-2 align-items-center"><span class="badge bg-success">${fmtInt(d.capacity)} Sheets/Day</span><span class="badge bg-secondary">${days} Work Days</span><span class="badge bg-success">${d.startDate} → ${schedule.finishDate}</span></div></div><div class="table-responsive" style="overflow:visible;"><table class="table table-bordered text-center align-middle mb-0"><thead><tr style="background:#f0fdf4; color:#1e293b;"><th style="width:40px;">#</th><th class="text-start">Title</th><th>Pg</th><th style="color:#2563eb;">Qty</th><th>Paper</th><th>Mat</th><th>Bind</th><th style="color:#16a34a;">Sheets</th>${costPricingVisible() ? "<th>Price/Book</th>" : ""}<th style="background:#059669; color:#fff;">Days</th></tr></thead><tbody>${digBody}</tbody><tfoot><tr class="total-row"><td colspan="3" class="text-end">TOTAL</td><td>${fmtInt(qty)}</td><td>—</td><td>—</td><td>—</td><td>${fmtInt(sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(cost)}</td>` : ""}<td class="total-days-digital">${days}</td></tr></tfoot></table></div></div>`;
+  }
   if ($("#optSignatures").is(":checked")) html += `<div class="print-signature-block"><div class="print-signature-box">Prepared By</div><div class="print-signature-box">Production Mgr</div><div class="print-signature-box">Press Operator</div><div class="print-signature-box">QA / Delivery</div></div>`;
   $("#printArea").html(html + "</div>");
 }
 document.getElementById("costStartDate").value = document.getElementById("prodStartDate").value;
+
+// ====================================================
+// TAB 4: MIXED (DIGITAL + OFFSET) PRODUCTION CALCULATOR
+// ====================================================
+let mixedHistory = readHistory("mixedHistory");
+
+function createMixedRow(item = {}) {
+  const machine = item.machine || "Offset";
+  const div = document.createElement("div");
+  div.className = "book-row row align-items-center g-1 g-md-2";
+  div.innerHTML = `
+    <div class="col-12 col-sm-6 col-lg-2 mb-1">
+      <input class="form-control form-control-sm mixed-group" list="mixedGroupList" placeholder="Faculty / Group" aria-label="Faculty or Group" value="${sanitize(item.group || "")}">
+    </div>
+    <div class="col-12 col-sm-6 col-lg-2 mb-1">
+      <input class="form-control form-control-sm mixed-title" placeholder="Book Title" aria-label="Book Title" value="${sanitize(item.title || "")}">
+    </div>
+    <div class="col-4 col-sm-3 col-lg-1 mb-1">
+      <input class="form-control form-control-sm mixed-pages" type="number" placeholder="Pages" min="1" inputmode="numeric" aria-label="Pages" value="${item.pages || ""}">
+    </div>
+    <div class="col-4 col-sm-3 col-lg-1 mb-1">
+      <input class="form-control form-control-sm mixed-qty" type="number" placeholder="Qty" min="1" inputmode="numeric" aria-label="Quantity" value="${item.qty || ""}">
+    </div>
+    <div class="col-4 col-sm-3 col-lg-1 mb-1">
+      <select class="form-select form-select-sm mixed-machine fw-semibold" aria-label="Print Machine">
+        <option value="Offset" ${machine === "Offset" ? "selected" : ""}>Offset</option>
+        <option value="Digital" ${machine === "Digital" ? "selected" : ""}>Digital</option>
+      </select>
+    </div>
+    <div class="col-3 col-sm-3 col-lg-1 mb-1">
+      <select class="form-select form-select-sm mixed-paper" aria-label="Digital Paper Size" ${machine === "Offset" ? "disabled" : ""} title="Paper size for Digital press">
+        <option value="A4" ${(item.paper || "A4") === "A4" ? "selected" : ""}>A4</option>
+        <option value="A3" ${item.paper === "A3" ? "selected" : ""}>A3</option>
+      </select>
+    </div>
+    <div class="col-3 col-sm-4 col-lg-1 mb-1">
+      <input class="form-control form-control-sm mixed-material" list="matOptions" value="${normalizeMaterial(item.material)}" placeholder="WF 80g" aria-label="Material">
+    </div>
+    <div class="col-4 col-sm-5 col-lg-2 mb-1">
+      <select class="form-select form-select-sm mixed-binding" aria-label="Binding">
+        <option value="Perfect" ${(item.binding || "Perfect") === "Perfect" ? "selected" : ""}>Perfect</option>
+        <option value="Staple" ${item.binding === "Staple" ? "selected" : ""}>Staple</option>
+      </select>
+    </div>
+    <div class="col-2 col-sm-3 col-lg-1 mb-1 text-end">
+      <button class="btn btn-outline-danger btn-sm removeMixedRow" title="Remove" aria-label="Remove book"><i class="fa fa-trash"></i></button>
+    </div>
+  `;
+  return div;
+}
+
+if (document.getElementById("mixedBookContainer")) {
+  document.getElementById("mixedBookContainer").appendChild(createMixedRow());
+  document.getElementById("mixedStartDate").value = document.getElementById("prodStartDate").value;
+}
+
+async function handleMixedImport(input) {
+  const file = input.files[0];
+  if (!file) return;
+  input.value = "";
+
+  const parsed = await FileImporter.parseFile(file);
+  if (parsed.errors.length > 0 && parsed.rows.length === 0) {
+    Swal.fire("Import Error", parsed.errors.join("<br>"), "error");
+    return;
+  }
+
+  const threshold = getVal("mixedThreshold", 200);
+  const { valid, errors, warnings } = FileImporter.validateMixed(parsed.rows, threshold);
+  showImportPreview(valid, errors, warnings, "mixed");
+}
+
+function executeMixedImport(data) {
+  const container = document.getElementById("mixedBookContainer");
+  container.innerHTML = "";
+  data.forEach((item) => container.appendChild(createMixedRow(item)));
+  Swal.fire("Success", `${data.length} book(s) loaded into Mixed Calculator`, "success");
+  runMixedCalc(false);
+}
+
+$("#addMixedRow").on("click", function () {
+  document.getElementById("mixedBookContainer").appendChild(createMixedRow());
+});
+
+$("#mixedBookContainer").on("click", ".removeMixedRow", function () {
+  const rows = document.querySelectorAll("#mixedBookContainer .book-row");
+  if (rows.length > 1) {
+    $(this).closest(".book-row").remove();
+    runMixedCalc(false);
+  } else {
+    Swal.fire("Info", "At least one book row is required", "info");
+  }
+});
+
+$("#mixedBookContainer").on("change", ".mixed-machine", function () {
+  const isOffset = $(this).val() === "Offset";
+  $(this).closest(".book-row").find(".mixed-paper").prop("disabled", isOffset);
+});
+
+$("#mixedAutoAssign").on("click", function () {
+  const threshold = getVal("mixedThreshold", 200);
+  let offCount = 0, digCount = 0;
+  document.querySelectorAll("#mixedBookContainer .book-row").forEach((row) => {
+    const qty = parseInt(row.querySelector(".mixed-qty").value) || 0;
+    if (qty <= 0) return;
+    const machine = qty >= threshold ? "Offset" : "Digital";
+    row.querySelector(".mixed-machine").value = machine;
+    row.querySelector(".mixed-paper").disabled = machine === "Offset";
+    if (machine === "Offset") offCount++; else digCount++;
+  });
+  runMixedCalc(false);
+  if (offCount + digCount > 0) {
+    Swal.fire("Auto-Assigned", `${offCount} Offset (Qty ≥ ${fmtInt(threshold)}) · ${digCount} Digital (Qty < ${fmtInt(threshold)})`, "success");
+  }
+});
+
+function mixedPricingVisible() {
+  return $("#mixedShowPricing").length ? $("#mixedShowPricing").is(":checked") : true;
+}
+
+function runMixedCalc(saveHistory = false) {
+  const extraInput = document.getElementById("mixedExtraDays");
+  const extraDays = extraInput.value === "" ? 0 : Number(extraInput.value);
+  if (!Number.isFinite(extraDays) || extraDays < 0 || !Number.isInteger(extraDays * 2)) {
+    extraInput.setCustomValidity("Use half-day steps: 0, 0.5, 1, 1.5, 2...");
+    extraInput.reportValidity();
+    $("#mixedResultArea, #mixedPrint, #mixedExportExcel").hide();
+    window._mixedData = null;
+    return;
+  }
+  extraInput.setCustomValidity("");
+
+  const formsPerDay = getVal("mixedFormsPerDay", 10);
+  const waste = getVal("mixedWaste", 5) / 100;
+  const wfPackCap = getVal("mixedWfPack", 500);
+  const mtPackCap = getVal("mixedMtPack", 250);
+  const glPackCap = getVal("mixedGlPack", 100);
+  const coverPackCap = getVal("mixedCoverPack", 100);
+  const digitalCap = getVal("mixedDigitalCap", 50000);
+  const scheduleMode = document.getElementById("mixedScheduleMode").value || "parallel";
+  const startDate = document.getElementById("mixedStartDate").value || new Date().toISOString().split("T")[0];
+  const holidays = (document.getElementById("mixedHolidays").value || "").split(/[,\s]+/).filter(Boolean);
+  const workSunday = Boolean(document.getElementById("mixedWorkSunday")?.checked);
+
+  const inkCap = getVal("prodInkCap", 33000);
+  const aluCap = getVal("prodAluCap", 15000);
+  const powderCap = getVal("prodPowderCap", 22000);
+  const blanketLife = getVal("prodBlanketLife", 500000);
+  const glueCap = getVal("prodGlueCap", 10000);
+  const laminateCap = getVal("prodLamCap", 4000);
+  const stapleCap = getVal("prodStapleCap", 10000);
+
+  const rows = document.querySelectorAll("#mixedBookContainer .book-row");
+  const offsetBooks = [], digitalBooks = [];
+  const enteredGroups = [], errorMessages = [], notices = [];
+  let hasError = false;
+
+  // Offset accumulators
+  let offQty = 0, offForms = 0, offA2 = 0, offPlates = 0, offPerfectQty = 0, offStapleQty = 0;
+  const offMatSheets = { WF: 0, MT: 0, GL: 0 };
+
+  // Digital accumulators
+  let digQty = 0, digSheets = 0, digCost = 0;
+
+  rows.forEach((row, index) => {
+    row.classList.remove("error-row");
+    const group = sanitize(row.querySelector(".mixed-group")?.value || "");
+    if (group) enteredGroups.push(group);
+    const title = sanitize(row.querySelector(".mixed-title").value) || `Book ${index + 1}`;
+    const originalPages = parseInt(row.querySelector(".mixed-pages").value) || 0;
+    const qty = parseInt(row.querySelector(".mixed-qty").value) || 0;
+    const machine = row.querySelector(".mixed-machine").value || "Offset";
+    const paper = row.querySelector(".mixed-paper").value || "A4";
+    const material = normalizeMaterial(row.querySelector(".mixed-material").value);
+    const baseMat = getBaseMaterial(material);
+    const binding = row.querySelector(".mixed-binding").value || "Perfect";
+
+    if (originalPages === 0 && qty === 0) return;
+    if (originalPages === 0 || qty === 0) {
+      errorMessages.push(`[${title}]: Both pages and quantity are required`);
+      row.classList.add("error-row");
+      hasError = true;
+      return;
+    }
+
+    if (machine === "Offset") {
+      if (originalPages < 4) {
+        errorMessages.push(`[${title}]: Offset pages must be at least 4`);
+        row.classList.add("error-row");
+        hasError = true;
+        return;
+      }
+      let pages = originalPages;
+      if (binding === "Perfect" && pages % 8 !== 0) {
+        pages = Math.ceil(pages / 8) * 8;
+        notices.push(`[Offset · ${title}]: ${originalPages}pg → ${pages}pg (+${pages - originalPages} blank for Perfect Binding)`);
+      } else if (binding === "Staple" && pages % 4 !== 0) {
+        pages = Math.ceil(pages / 4) * 4;
+        notices.push(`[Offset · ${title}]: ${originalPages}pg → ${pages}pg (+${pages - originalPages} blank for Staple Binding)`);
+      }
+      const forms = Math.ceil(pages / 8);
+      const insideA2 = Math.ceil(((forms / 2) * qty) * (1 + waste));
+      const plateCount = forms * 8;
+      const daysForBook = roundUpHalfDay(forms / formsPerDay);
+
+      offQty += qty;
+      offForms += forms;
+      offA2 += insideA2;
+      offPlates += plateCount;
+      offMatSheets[baseMat] = (offMatSheets[baseMat] || 0) + insideA2;
+      if (binding === "Perfect") offPerfectQty += qty; else offStapleQty += qty;
+
+      offsetBooks.push({
+        machine: "Offset", group, title,
+        pages: fmtInt(pages), originalPages, finalPages: pages, addedPages: pages - originalPages,
+        qty: fmtInt(qty), material, binding,
+        forms: fmtInt(forms), a2: fmtInt(insideA2), plates: fmtInt(plateCount), days: fmtInt(daysForBook),
+        rawQty: qty, rawForms: forms, rawA2: insideA2, rawPlates: plateCount, rawDays: daysForBook
+      });
+    } else {
+      const sheetsPerBook = Math.ceil(originalPages / 2);
+      const totalSheetsBook = sheetsPerBook * qty;
+      const tonerSheets = paper === "A4" ? sheetsPerBook + 4 : sheetsPerBook * 2 + 4;
+      const tonerCost = tonerSheets * COST.TONER_PER_SHEET;
+      const insideCost = paper === "A4" ? sheetsPerBook * COST.INSIDE_A4 : sheetsPerBook * COST.INSIDE_A3;
+      const pricePerBook = tonerCost + insideCost + COST.COVER + COST.LAMINATE +
+        (binding === "Perfect" ? COST.BINDING : COST.STAPLE);
+      const daysForBook = roundUpHalfDay(totalSheetsBook / digitalCap);
+
+      digQty += qty;
+      digSheets += totalSheetsBook;
+      digCost += pricePerBook * qty;
+
+      digitalBooks.push({
+        machine: "Digital", group, title,
+        pages: originalPages, qty, paper, material, rawMaterial: material,
+        binding, sheets: totalSheetsBook, pricePerBook, days: daysForBook
+      });
+    }
+  });
+
+  updateGroupDatalist("mixedGroupList", enteredGroups);
+
+  if (hasError) {
+    Swal.fire("Validation Errors", errorMessages.join("<br>"), "error");
+    window._mixedData = null;
+    $("#mixedResultArea, #mixedPrint, #mixedExportExcel").hide();
+    return;
+  }
+
+  $("#mixedPageAdjustments").html(notices.length
+    ? `<strong>Blank pages added for Offset binding:</strong><br>${notices.join("<br>")}`
+    : "").toggle(notices.length > 0);
+
+  if (!offsetBooks.length && !digitalBooks.length) {
+    window._mixedData = null;
+    $("#mixedResultArea, #mixedPrint, #mixedExportExcel").hide();
+    return;
+  }
+
+  // Offset packs & consumables
+  const wfPacks = Math.ceil((offMatSheets.WF || 0) / wfPackCap);
+  const mtPacks = Math.ceil((offMatSheets.MT || 0) / mtPackCap);
+  const glPacks = Math.ceil((offMatSheets.GL || 0) / glPackCap);
+  const offInsidePacks = wfPacks + mtPacks + glPacks;
+  const offCoverA3 = Math.ceil(offQty * (1 + waste));
+  const offCoverPacks = offQty > 0 ? Math.ceil(Math.ceil(offCoverA3 / 4) / coverPackCap) : 0;
+  const consumables = {
+    ink: Math.ceil(offA2 / inkCap),
+    alu: Math.ceil(offA2 / aluCap),
+    powder: Math.ceil(offA2 / powderCap),
+    blanket: Math.ceil(offA2 / blanketLife),
+    glue: Math.ceil(offPerfectQty / glueCap),
+    lam: Math.ceil(offQty / laminateCap),
+    staple: Math.ceil(offStapleQty / stapleCap)
+  };
+
+  // Digital packs
+  const digGroups = digitalBooks.length ? digitalPaperGroups(digitalBooks) : [];
+  const digInsidePacks = digGroups.filter((g) => g.label !== "Cover").reduce((s, g) => s + g.packs, 0);
+  const digCoverPacks = digQty > 0 ? Math.ceil(digQty / COST.COVER_PACK) : 0;
+
+  // Schedules
+  const offsetDays = offsetBooks.length ? roundUpHalfDay(offForms / formsPerDay) : 0;
+  const digitalDays = digitalBooks.length ? roundUpHalfDay(digSheets / digitalCap) : 0;
+  const baseDays = scheduleMode === "parallel" ? Math.max(offsetDays, digitalDays) : (offsetDays + digitalDays);
+  const overallDays = baseDays + extraDays;
+  const offsetSchedule = calcFinishDate(offsetDays, startDate, holidays, workSunday);
+  const digitalSchedule = calcFinishDate(digitalDays, startDate, holidays, workSunday);
+  const overallSchedule = calcFinishDate(overallDays, startDate, holidays, workSunday);
+
+  // Combined KPI Summary Cards
+  const totalBooks = offsetBooks.length + digitalBooks.length;
+  const totalQty = offQty + digQty;
+  const summaryCards = [
+    { title: `Books (${offsetBooks.length} Off · ${digitalBooks.length} Dig)`, value: fmtInt(totalBooks), bg: "#f0f0f0", color: "#475569" },
+    { title: "Total Qty", value: fmtInt(totalQty), bg: "#eaf6ff", color: "#2980b9" },
+    { title: "Offset Days", value: offsetBooks.length ? `${offsetDays}d` : "—", bg: "#f5eef8", color: "#7c3aed" },
+    { title: "Digital Days", value: digitalBooks.length ? `${digitalDays}d` : "—", bg: "#e8fdf5", color: "#059669" },
+    { title: `Overall (${scheduleMode === "parallel" ? "Parallel" : "Seq"})`, value: `${overallDays}d`, bg: "#fef9e7", color: "#d97706" },
+    { title: "Finish Date", value: overallSchedule.finishDate, bg: "#e8f4f8", color: "#0d9488" },
+    ...(mixedPricingVisible() && digitalBooks.length ? [{ title: "Digital Cost", value: fmtPrice(digCost), bg: "#fdedec", color: "#e11d48" }] : [])
+  ];
+  $("#mixedSummaryCards").html(summaryCards.map((c) => `
+    <div class="col-6 col-md-4 col-lg"><div class="summary-box" style="background:${c.bg}; border:2px solid ${c.color};">
+      <div class="tiny-label text-uppercase">${c.title}</div>
+      <h5 class="mb-0 fw-bold" style="color:${c.color};font-size:${c.title === "Finish Date" ? "1.05rem" : "1.25rem"};">${c.value}</h5>
+    </div></div>
+  `).join(""));
+
+  // Render Offset Section
+  if (offsetBooks.length) {
+    $("#mixedOffsetHeaderBadges").html(`
+      <span class="badge bg-primary">${fmtInt(formsPerDay)} Child/Day</span>
+      <span class="badge bg-secondary">${offsetDays} Work Days</span>
+      <span class="badge bg-success">${startDate} → ${offsetSchedule.finishDate}</span>
+    `);
+    $("#mixedOffsetBadges").html(`
+      <span class="badge bg-primary px-2 py-1">WF: ${fmtInt(offMatSheets.WF)} sh (${fmtInt(wfPacks)} pk @${wfPackCap})</span>
+      <span class="badge bg-secondary px-2 py-1">MT: ${fmtInt(offMatSheets.MT)} sh (${fmtInt(mtPacks)} pk @${mtPackCap})</span>
+      <span class="badge bg-dark px-2 py-1">GL: ${fmtInt(offMatSheets.GL)} sh (${fmtInt(glPacks)} pk @${glPackCap})</span>
+      <span class="badge bg-danger px-2 py-1">Cover: ${fmtInt(offCoverA3)} A3 (${fmtInt(offCoverPacks)} pk @${coverPackCap})</span>
+      <span class="badge bg-info text-dark px-2 py-1">CTP Plates: ${fmtInt(offPlates)}</span>
+    `);
+    let offHtml = "";
+    groupBooksByFaculty(offsetBooks).forEach((section) => {
+      if (section.label) {
+        const sQty = section.books.reduce((s, b) => s + b.rawQty, 0);
+        offHtml += renderFacultySectionRow(section.label, 9, section.books.length, sQty);
+      }
+      section.books.forEach((b, i) => {
+        offHtml += `<tr>
+          <td>${i + 1}</td>
+          <td class="text-start"><strong>${b.title}</strong></td>
+          <td>${b.pages}${b.addedPages ? `<div class="blank-pg-note">+${b.addedPages} blank</div>` : ""}</td>
+          <td style="color:#2563eb;font-weight:700">${b.qty}</td>
+          <td><span class="badge mat-pill">${b.material}</span></td>
+          <td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
+          <td style="color:#7e22ce;font-weight:700">${b.forms}</td>
+          <td style="color:#dc2626">${b.plates}</td>
+          <td style="background:#eff6ff;color:#1d4ed8;font-weight:700">${b.days}</td>
+        </tr>`;
+      });
+    });
+    $("#mixedOffsetBody").html(offHtml);
+    $("#mixedOffsetFoot").html(`<tr class="total-row">
+      <td colspan="2" class="text-end">OFFSET TOTAL</td><td>—</td><td>${fmtInt(offQty)}</td><td>—</td><td>—</td>
+      <td>${fmtInt(offForms)}</td><td>${fmtInt(offPlates)}</td>
+      <td class="total-days-offset">${offsetDays}</td>
+    </tr>`);
+    $("#mixedConsumablesBody").html(`<tr>
+      <td>${fmtInt(consumables.ink)}</td><td>${fmtInt(consumables.alu)}</td><td>${fmtInt(consumables.powder)}</td>
+      <td>${fmtInt(consumables.blanket)}</td><td>${fmtInt(consumables.glue)}</td><td>${fmtInt(consumables.lam)}</td>
+      <td>${fmtInt(consumables.staple)}</td>
+    </tr>`);
+    $("#mixedOffsetSection").show();
+  } else {
+    $("#mixedOffsetSection").hide();
+  }
+
+  // Render Digital Section
+  const showPrice = mixedPricingVisible();
+  $(".mixed-pricing-column").toggle(showPrice);
+  if (digitalBooks.length) {
+    $("#mixedDigitalHeaderBadges").html(`
+      <span class="badge bg-success">${fmtInt(digitalCap)} Sheets/Day</span>
+      <span class="badge bg-secondary">${digitalDays} Work Days</span>
+      <span class="badge bg-success">${startDate} → ${digitalSchedule.finishDate}</span>
+    `);
+    $("#mixedDigitalBadges").html(digitalPaperBadges(digitalBooks));
+    const digColCount = showPrice ? 10 : 9;
+    let digHtml = "";
+    groupBooksByFaculty(digitalBooks).forEach((section) => {
+      if (section.label) {
+        const sQty = section.books.reduce((s, b) => s + b.qty, 0);
+        digHtml += renderFacultySectionRow(section.label, digColCount, section.books.length, sQty);
+      }
+      section.books.forEach((b, i) => {
+        digHtml += `<tr>
+          <td>${i + 1}</td>
+          <td class="text-start"><strong>${sanitize(b.title)}</strong></td>
+          <td>${fmtInt(b.pages)}</td>
+          <td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td>
+          <td><span class="badge mat-pill">${b.paper}</span></td>
+          <td><span class="badge mat-pill">${b.rawMaterial}</span></td>
+          <td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
+          <td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>
+          ${showPrice ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}
+          <td style="background:#f0fdf4;color:#15803d;font-weight:700">${b.days}</td>
+        </tr>`;
+      });
+    });
+    $("#mixedDigitalBody").html(digHtml);
+    $("#mixedDigitalFoot").html(`<tr class="total-row">
+      <td colspan="3" class="text-end">DIGITAL TOTAL</td><td>${fmtInt(digQty)}</td><td>—</td><td>—</td><td>—</td>
+      <td>${fmtInt(digSheets)}</td>${showPrice ? `<td>${fmtPrice(digCost)}</td>` : ""}<td class="total-days-digital">${digitalDays}</td>
+    </tr>`);
+    $("#mixedDigitalSection").show();
+  } else {
+    $("#mixedDigitalSection").hide();
+  }
+
+  window._mixedData = {
+    offsetBooks, digitalBooks,
+    totalBooks, totalQty,
+    offQty, offForms, offA2, offPlates, offInsidePacks, offCoverPacks, offCoverA3,
+    offMatSheets, wfPacks, mtPacks, glPacks, wfPackCap, mtPackCap, glPackCap, coverPackCap,
+    consumables, formsPerDay,
+    digQty, digSheets, digCost, digInsidePacks, digCoverPacks, digGroups, digitalCap,
+    offsetDays, digitalDays, overallDays, extraDays, scheduleMode, startDate, holidays, workSunday,
+    offsetFinish: offsetSchedule.finishDate,
+    digitalFinish: digitalSchedule.finishDate,
+    overallFinish: overallSchedule.finishDate
+  };
+
+  $("#mixedResultArea, #mixedPrint, #mixedExportExcel").show();
+  if (saveHistory) saveMixedHistory(window._mixedData);
+}
+
+const mixedSettingIds = ["mixedThreshold", "mixedFormsPerDay", "mixedWaste", "mixedWfPack", "mixedMtPack", "mixedGlPack", "mixedCoverPack", "mixedDigitalCap", "mixedStartDate", "mixedExtraDays", "mixedScheduleMode", "mixedHolidays"];
+
+function saveMixedHistory(data) {
+  const books = [
+    ...data.offsetBooks.map((b) => ({ group: b.group || "", title: b.title, pages: b.originalPages, qty: b.rawQty, machine: "Offset", paper: "A4", material: b.material, binding: b.binding })),
+    ...data.digitalBooks.map((b) => ({ group: b.group || "", title: b.title, pages: b.pages, qty: b.qty, machine: "Digital", paper: b.paper, material: b.rawMaterial, binding: b.binding }))
+  ];
+  const entry = {
+    timestamp: new Date().toLocaleString("en-US"),
+    settings: {
+      ...Object.fromEntries(mixedSettingIds.map((id) => [id, document.getElementById(id).value])),
+      mixedWorkSunday: Boolean(document.getElementById("mixedWorkSunday")?.checked)
+    },
+    books
+  };
+  const sig = JSON.stringify({ settings: entry.settings, books: entry.books });
+  if (mixedHistory[0]?.signature === sig) return;
+  entry.signature = sig;
+  mixedHistory.unshift(entry);
+  if (mixedHistory.length > 50) mixedHistory.pop();
+  try { localStorage.setItem("mixedHistory", JSON.stringify(mixedHistory)); } catch (e) { console.warn("Could not save Mixed history", e); }
+  updateMixedHistoryUI();
+}
+
+function updateMixedHistoryUI() {
+  const html = mixedHistory.map((h, i) => {
+    const off = h.books.filter((b) => b.machine === "Offset").length;
+    const dig = h.books.filter((b) => b.machine === "Digital").length;
+    const qty = h.books.reduce((s, b) => s + (Number(b.qty) || 0), 0);
+    return `<div class="history-card p-2 mb-1 rounded border small" data-index="${i}" role="button"><b>${sanitize(h.timestamp)}</b> | ${off} Offset · ${dig} Digital | Qty ${fmtInt(qty)}</div>`;
+  }).join("") || '<div class="text-muted small p-2">No saved Mixed jobs yet. Calculate a job to save it here.</div>';
+  $("#mixedHistoryCards").html(html);
+}
+
+$("#toggleMixedHistory").on("click", () => $("#mixedHistoryArea").toggle());
+$("#clearMixedHistory").on("click", function () {
+  mixedHistory = [];
+  localStorage.removeItem("mixedHistory");
+  updateMixedHistoryUI();
+});
+$("#mixedHistoryCards").on("click", ".history-card", function () {
+  const entry = mixedHistory[$(this).data("index")];
+  if (!entry) return;
+  mixedSettingIds.forEach((id) => { if (entry.settings?.[id] !== undefined) $(`#${id}`).val(entry.settings[id]); });
+  if (document.getElementById("mixedWorkSunday")) document.getElementById("mixedWorkSunday").checked = Boolean(entry.settings?.mixedWorkSunday);
+  const container = document.getElementById("mixedBookContainer");
+  container.innerHTML = "";
+  (entry.books || []).forEach((b) => container.appendChild(createMixedRow(b)));
+  if (!container.children.length) container.appendChild(createMixedRow());
+  $("#mixedHistoryArea").hide();
+  runMixedCalc(false);
+});
+updateMixedHistoryUI();
+
+$("#mixedCalculate").on("click", () => runMixedCalc(true));
+$("#mixedShowPricing, #mixedWorkSunday, #mixedScheduleMode").on("change", () => { if (window._mixedData) runMixedCalc(false); });
+
+// --- Mixed Export Excel (Multi-sheet: Summary + Offset Production + Digital Production) ---
+$("#mixedExportExcel").on("click", function () {
+  const d = window._mixedData;
+  if (!d) { Swal.fire("Info", "Please calculate first.", "info"); return; }
+
+  const wb = XLSX.utils.book_new();
+  const summaryRows = [
+    ["Mixed Production Job Calculation (Digital + Offset)"],
+    ["Generated:", new Date().toLocaleString("en-US")],
+    [],
+    ["SUMMARY"],
+    ["Total Books", d.totalBooks],
+    ["Offset Books", d.offsetBooks.length],
+    ["Digital Books", d.digitalBooks.length],
+    ["Total Qty", d.totalQty],
+    ["Schedule Mode", d.scheduleMode === "parallel" ? "Parallel (Run Together)" : "Sequential"],
+    ["Start Date", d.startDate],
+    ["Offset Work Days", d.offsetDays],
+    ["Digital Work Days", d.digitalDays],
+    ["Extra Days", d.extraDays],
+    ["Overall Work Days", d.overallDays],
+    ["Overall Finish Date", d.overallFinish]
+  ];
+  if (mixedPricingVisible() && d.digitalBooks.length) {
+    summaryRows.push(["Digital Est. Cost", Number(d.digCost.toFixed(2))]);
+  }
+  const wsSummary = XLSX.utils.aoa_to_sheet(summaryRows);
+  wsSummary["!cols"] = [{ wch: 24 }, { wch: 24 }];
+  XLSX.utils.book_append_sheet(wb, wsSummary, "Summary");
+
+  if (d.offsetBooks.length) {
+    const rows = [
+      ["OFFSET PRODUCTION"],
+      ["Speed", `${d.formsPerDay} Child/Day`, "Work Days", d.offsetDays, "Finish", d.offsetFinish],
+      [],
+      ["#", "Title", "Pages", "Qty", "Material", "Binding", "Child", "A2 Sheets", "Plates", "Days", "Original Pages", "Blank Pages Added"]
+    ];
+    const merges = [];
+    groupBooksByFaculty(d.offsetBooks).forEach((sec) => {
+      if (sec.label) {
+        const r = rows.length;
+        rows.push([sec.label]);
+        merges.push({ s: { r, c: 0 }, e: { r, c: 11 } });
+      }
+      sec.books.forEach((b, i) => rows.push([i + 1, b.title, b.pages, b.qty, b.material, b.binding, b.forms, b.a2, b.plates, b.days, b.originalPages, b.addedPages]));
+    });
+    rows.push(["", "OFFSET TOTAL", "", d.offQty, "", "", d.offForms, d.offA2, d.offPlates, d.offsetDays]);
+    rows.push([], ["CONSUMABLES"], ["Ink", "Alu", "Powder", "Blanket", "Glue", "Laminate", "Staples"],
+      [d.consumables.ink, d.consumables.alu, d.consumables.powder, d.consumables.blanket, d.consumables.glue, d.consumables.lam, d.consumables.staple]);
+    const wsOff = XLSX.utils.aoa_to_sheet(rows);
+    if (merges.length) wsOff["!merges"] = merges;
+    wsOff["!cols"] = [{ wch: 5 }, { wch: 28 }, { wch: 10 }, { wch: 10 }, { wch: 8 }, { wch: 10 }, { wch: 8 }, { wch: 12 }, { wch: 8 }, { wch: 6 }];
+    XLSX.utils.book_append_sheet(wb, wsOff, "Offset Production");
+  }
+
+  if (d.digitalBooks.length) {
+    const showPrice = mixedPricingVisible();
+    const colCount = showPrice ? 10 : 9;
+    const rows = [
+      ["DIGITAL PRODUCTION"],
+      ["Speed", `${fmtInt(d.digitalCap)} Sheets/Day`, "Work Days", d.digitalDays, "Finish", d.digitalFinish],
+      [],
+      showPrice
+        ? ["#", "Title", "Pages", "Qty", "Paper", "Material", "Binding", "Sheets", "Price/Book", "Days"]
+        : ["#", "Title", "Pages", "Qty", "Paper", "Material", "Binding", "Sheets", "Days"]
+    ];
+    const merges = [];
+    groupBooksByFaculty(d.digitalBooks).forEach((sec) => {
+      if (sec.label) {
+        const r = rows.length;
+        rows.push([sec.label]);
+        merges.push({ s: { r, c: 0 }, e: { r, c: colCount - 1 } });
+      }
+      sec.books.forEach((b, i) => rows.push(showPrice
+        ? [i + 1, b.title, b.pages, b.qty, b.paper, b.rawMaterial, b.binding, b.sheets, Number(b.pricePerBook.toFixed(2)), b.days]
+        : [i + 1, b.title, b.pages, b.qty, b.paper, b.rawMaterial, b.binding, b.sheets, b.days]));
+    });
+    rows.push(showPrice
+      ? ["", "DIGITAL TOTAL", "", d.digQty, "", "", "", d.digSheets, Number(d.digCost.toFixed(2)), d.digitalDays]
+      : ["", "DIGITAL TOTAL", "", d.digQty, "", "", "", d.digSheets, d.digitalDays]);
+    const wsDig = XLSX.utils.aoa_to_sheet(rows);
+    if (merges.length) wsDig["!merges"] = merges;
+    wsDig["!cols"] = [{ wch: 5 }, { wch: 28 }, { wch: 8 }, { wch: 10 }, { wch: 7 }, { wch: 8 }, { wch: 10 }, { wch: 10 }, { wch: 11 }, { wch: 8 }];
+    XLSX.utils.book_append_sheet(wb, wsDig, "Digital Production");
+  }
+
+  XLSX.writeFile(wb, "mixed_production_" + new Date().toISOString().split("T")[0] + ".xlsx");
+});
+
+// --- Mixed Print Preview (Unified or Offset-Only or Digital-Only) ---
+function buildMixedPrintPreview() {
+  const d = window._mixedData;
+  if (!d) return;
+
+  const scale = $("#printScaleSelect").val() || "compact";
+  const showHeader = $("#optHeader").is(":checked");
+  const showSummary = $("#optSummary").is(":checked");
+  const showMaterials = $("#optMaterials").is(":checked");
+  const showBreakdown = $("#optBreakdown").is(":checked");
+  const showConsumables = $("#optConsumables").is(":checked");
+  const showSignatures = $("#optSignatures").is(":checked");
+  const showPrice = mixedPricingVisible();
+
+  const allBooks = [...d.offsetBooks, ...d.digitalBooks];
+  const selectedIndices = [];
+  $(".print-book-opt:checked").each(function () { selectedIndices.push(parseInt($(this).val(), 10)); });
+  const selected = allBooks.filter((_, i) => selectedIndices.includes(i));
+  const selOffset = selected.filter((b) => b.machine === "Offset");
+  const selDigital = selected.filter((b) => b.machine === "Digital");
+
+  const offQty = selOffset.reduce((s, b) => s + b.rawQty, 0);
+  const offForms = selOffset.reduce((s, b) => s + b.rawForms, 0);
+  const offA2 = selOffset.reduce((s, b) => s + b.rawA2, 0);
+  const offPlates = selOffset.reduce((s, b) => s + b.rawPlates, 0);
+  const offDays = selOffset.length ? roundUpHalfDay(offForms / d.formsPerDay) : 0;
+
+  const digQty = selDigital.reduce((s, b) => s + b.qty, 0);
+  const digSheets = selDigital.reduce((s, b) => s + b.sheets, 0);
+  const digCost = selDigital.reduce((s, b) => s + b.pricePerBook * b.qty, 0);
+  const digDays = selDigital.length ? roundUpHalfDay(digSheets / d.digitalCap) : 0;
+
+  const baseDays = d.scheduleMode === "parallel" ? Math.max(offDays, digDays) : (offDays + digDays);
+  const overallDays = selected.length ? baseDays + d.extraDays : 0;
+  const finish = calcFinishDate(overallDays, d.startDate, d.holidays, Boolean(d.workSunday)).finishDate;
+  const ticketTitle = selOffset.length && selDigital.length
+    ? "Mixed Production Job Ticket (Offset + Digital)"
+    : selOffset.length ? "Offset Production Job Ticket" : "Digital Production Job Ticket";
+
+  let html = `<div class="print-container print-scale-${scale === "fit1" ? "compact" : scale}">`;
+
+  if (showHeader) {
+    html += `
+      <div class="print-header mb-3 pb-2 border-bottom">
+        <div class="d-flex justify-content-between align-items-center mb-1">
+          <div class="text-start">
+            <h4 class="fw-bold mb-1 text-dark"><i class="fa-solid fa-layer-group text-primary me-1"></i> ${ticketTitle}</h4>
+            <div class="d-flex gap-2 mt-1 flex-wrap">
+              <span class="badge bg-dark px-3 py-1">${selected.length} Job${selected.length > 1 ? "s" : ""}</span>
+              ${selOffset.length ? `<span class="badge bg-primary px-3 py-1">${selOffset.length} Offset (${fmtInt(offQty)} qty)</span>` : ""}
+              ${selDigital.length ? `<span class="badge bg-success px-3 py-1">${selDigital.length} Digital (${fmtInt(digQty)} qty)</span>` : ""}
+            </div>
+          </div>
+          <div class="text-end" style="font-size: 13.5px; color:#475569;">
+            <div><b>Start Date:</b> <span class="badge bg-primary px-2 py-1">${d.startDate}</span></div>
+            <div class="mt-1"><b>Target Finish:</b> <span class="badge bg-success px-2 py-1">${finish}</span></div>
+          </div>
+        </div>
+        <div class="meta-bar d-flex justify-content-center gap-4 text-muted flex-wrap mt-2 pt-2 border-top" style="font-size: 13px;">
+          <span><b>Mode:</b> ${d.scheduleMode === "parallel" ? "Parallel" : "Sequential"}</span>
+          ${selOffset.length ? `<span><b>Offset:</b> ${offDays}d (${d.formsPerDay} Child/Day)</span>` : ""}
+          ${selDigital.length ? `<span><b>Digital:</b> ${digDays}d (${fmtInt(d.digitalCap)} sh/Day)</span>` : ""}
+          <span><b>Overall:</b> ${overallDays} Work Days</span>
+          ${d.workSunday ? '<span class="badge bg-warning text-dark">Sunday OT</span>' : ""}
+        </div>
+      </div>`;
+  }
+
+  if (showSummary) {
+    const cards = [
+      ["BOOKS", fmtInt(selected.length), "#475569"],
+      ["TOTAL QTY", fmtInt(offQty + digQty), "#2563eb"],
+      ...(selOffset.length ? [["OFFSET CHILD", fmtInt(offForms), "#7e22ce"], ["A2 SHEETS", fmtInt(offA2), "#16a34a"], ["CTP PLATES", fmtInt(offPlates), "#0f766e"]] : []),
+      ...(selDigital.length ? [["DIGITAL SH", fmtInt(digSheets), "#059669"]] : []),
+      ["WORK DAYS", `${overallDays}d`, "#d97706"]
+    ];
+    html += `<div class="prod-summary-grid mb-3">${cards.map(([l, v, c]) => `<div class="summary-box" style="background:#f8fafc;border:2px solid ${c}"><div class="tiny-label" style="color:${c}">${l}</div><h5 class="mb-0 fw-bold" style="color:${c}">${v}</h5></div>`).join("")}</div>`;
+  }
+
+  if (showMaterials) {
+    if (selOffset.length) {
+      html += `<div class="material-badges-row mb-2">
+        <span class="badge" style="background:#2563eb !important; color:#fff;">Offset WF: ${fmtInt(d.offMatSheets.WF)} sh (${fmtInt(d.wfPacks)} pk)</span>
+        <span class="badge" style="background:#64748b !important; color:#fff;">Offset MT: ${fmtInt(d.offMatSheets.MT)} sh (${fmtInt(d.mtPacks)} pk)</span>
+        <span class="badge" style="background:#334155 !important; color:#fff;">Offset GL: ${fmtInt(d.offMatSheets.GL)} sh (${fmtInt(d.glPacks)} pk)</span>
+        <span class="badge" style="background:#dc2626 !important; color:#fff;">Offset Cover: ${fmtInt(d.offCoverA3)} A3 (${fmtInt(d.offCoverPacks)} pk)</span>
+      </div>`;
+    }
+    if (selDigital.length) {
+      html += `<div class="material-badges-row mb-3">${digitalPaperBadges(selDigital)}</div>`;
+    }
+  }
+
+  if (showBreakdown && selOffset.length) {
+    let offRows = "";
+    groupBooksByFaculty(selOffset).forEach((sec) => {
+      if (sec.label) offRows += renderFacultySectionRow(sec.label, 9, sec.books.length, sec.books.reduce((s, b) => s + b.rawQty, 0));
+      sec.books.forEach((b, i) => {
+        offRows += `<tr>
+          <td>${i + 1}</td><td class="text-start fw-semibold">${b.title}</td>
+          <td>${b.pages}${b.addedPages ? `<div class="blank-pg-note">+${b.addedPages} blank</div>` : ""}</td>
+          <td style="color:#2563eb;font-weight:700">${b.qty}</td><td><span class="badge bg-light text-dark border">${b.material}</span></td>
+          <td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
+          <td style="color:#7e22ce;font-weight:700">${b.forms}</td>
+          <td style="color:#dc2626">${b.plates}</td><td style="background:#eff6ff;font-weight:700;color:#2563eb">${b.days}</td>
+        </tr>`;
+      });
+    });
+    html += `<div class="card print-flow-card p-3 mb-3 border">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <h6 class="fw-bold mb-0"><i class="fa-solid fa-industry text-primary me-1"></i> Offset Production Breakdown</h6>
+        <span class="badge bg-primary">${offDays} Work Days</span>
+      </div>
+      <div class="table-responsive" style="overflow:visible;"><table class="table table-bordered text-center align-middle mb-0">
+        <thead><tr style="background:#f1f5f9"><th>#</th><th class="text-start">Title</th><th>Final Pg</th><th>Qty</th><th>Mat</th><th>Bind</th><th>Child</th><th>Plates</th><th style="background:#2563eb;color:#fff">Days</th></tr></thead>
+        <tbody>${offRows}</tbody>
+        <tfoot><tr class="total-row"><td colspan="2" class="text-end">OFFSET TOTAL</td><td>—</td><td>${fmtInt(offQty)}</td><td>—</td><td>—</td><td>${fmtInt(offForms)}</td><td>${fmtInt(offPlates)}</td><td class="total-days-offset">${offDays}</td></tr></tfoot>
+      </table></div>
+    </div>`;
+  }
+
+  if (showConsumables && selOffset.length) {
+    html += `<div class="card p-3 mb-3 border">
+      <h6 class="fw-bold mb-2"><i class="fa-solid fa-toolbox text-primary me-1"></i> Offset Consumables</h6>
+      <table class="table table-bordered text-center align-middle mb-0 consumables-table">
+        <thead><tr style="background:#f1f5f9"><th>Ink</th><th>Alu</th><th>Powder</th><th>Blanket</th><th>Glue</th><th>Lam</th><th>Staple</th></tr></thead>
+        <tbody><tr><td>${fmtInt(d.consumables.ink)}</td><td>${fmtInt(d.consumables.alu)}</td><td>${fmtInt(d.consumables.powder)}</td><td>${fmtInt(d.consumables.blanket)}</td><td>${fmtInt(d.consumables.glue)}</td><td>${fmtInt(d.consumables.lam)}</td><td>${fmtInt(d.consumables.staple)}</td></tr></tbody>
+      </table>
+    </div>`;
+  }
+
+  if (showBreakdown && selDigital.length) {
+    const digCols = showPrice ? 10 : 9;
+    let digRows = "";
+    groupBooksByFaculty(selDigital).forEach((sec) => {
+      if (sec.label) digRows += renderFacultySectionRow(sec.label, digCols, sec.books.length, sec.books.reduce((s, b) => s + b.qty, 0));
+      sec.books.forEach((b, i) => {
+        digRows += `<tr>
+          <td>${i + 1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td>
+          <td><span class="badge bg-light text-dark border">${b.paper}</span></td><td><span class="badge bg-light text-dark border">${b.rawMaterial}</span></td><td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
+          <td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${showPrice ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}
+          <td style="background:#f0fdf4;color:#15803d;font-weight:700">${b.days}</td>
+        </tr>`;
+      });
+    });
+    html += `<div class="card print-flow-card p-3 mb-3 border">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <h6 class="fw-bold mb-0"><i class="fa-solid fa-print text-success me-1"></i> Digital Production Breakdown</h6>
+        <span class="badge bg-success">${digDays} Work Days</span>
+      </div>
+      <div class="table-responsive" style="overflow:visible;"><table class="table table-bordered text-center align-middle mb-0">
+        <thead><tr style="background:#f0fdf4"><th>#</th><th class="text-start">Title</th><th>Pg</th><th style="color:#2563eb;">Qty</th><th>Paper</th><th>Mat</th><th>Bind</th><th style="color:#16a34a;">Sheets</th>${showPrice ? "<th>Price/Book</th>" : ""}<th style="background:#059669;color:#fff">Days</th></tr></thead>
+        <tbody>${digRows}</tbody>
+        <tfoot><tr class="total-row"><td colspan="3" class="text-end">DIGITAL TOTAL</td><td>${fmtInt(digQty)}</td><td>—</td><td>—</td><td>—</td><td>${fmtInt(digSheets)}</td>${showPrice ? `<td>${fmtPrice(digCost)}</td>` : ""}<td class="total-days-digital">${digDays}</td></tr></tfoot>
+      </table></div>
+    </div>`;
+  }
+
+  if (showSignatures) {
+    html += `<div class="print-signature-block"><div class="print-signature-box">Prepared By</div><div class="print-signature-box">Production Mgr</div><div class="print-signature-box">Press Operator</div><div class="print-signature-box">QA / Delivery</div></div>`;
+  }
+
+  $("#printArea").html(html + "</div>");
+}
 

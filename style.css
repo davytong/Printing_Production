@@ -303,21 +303,27 @@ h5.text-center i {
   box-shadow: var(--shadow-md);
 }
 
-/* ===== 7 KPI SUMMARY CARDS (RESPONSIVE) ===== */
-#prodSummaryRow {
+/* ===== KPI SUMMARY CARDS (UNIFIED ACROSS ALL 3 TABS) ===== */
+#prodSummaryRow,
+.kpi-summary-row {
   margin-bottom: 14px !important;
   width: 100% !important;
 }
 
 @media (min-width: 992px) {
-  #prodSummaryRow {
+  #prodSummaryRow,
+  .kpi-summary-row {
     display: flex !important;
     flex-direction: row !important;
     flex-wrap: nowrap !important;
     gap: 8px !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
   }
   #prodSummaryRow > div,
-  #prodSummaryRow > [class*="col-"] {
+  #prodSummaryRow > [class*="col-"],
+  .kpi-summary-row > div,
+  .kpi-summary-row > [class*="col-"] {
     flex: 1 1 0 !important;
     width: 0 !important;
     max-width: 100% !important;
@@ -325,34 +331,42 @@ h5.text-center i {
     padding: 0 !important;
     margin: 0 !important;
   }
-  #prodMaterialBreakdown {
+  #prodMaterialBreakdown,
+  .material-badges-bar {
     display: flex !important;
     flex-direction: row !important;
-    flex-wrap: nowrap !important;
+    flex-wrap: wrap !important;
     justify-content: space-between !important;
     gap: 8px !important;
     width: 100% !important;
     margin-bottom: 14px !important;
   }
-  #prodMaterialBreakdown .badge {
-    flex: 1 1 0 !important;
+  #prodMaterialBreakdown .badge,
+  .material-badges-bar .badge {
+    flex: 1 1 160px !important;
   }
 }
 
 @media (max-width: 991.98px) and (min-width: 576px) {
-  #prodSummaryRow {
+  #prodSummaryRow,
+  .kpi-summary-row {
     display: grid !important;
     grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)) !important;
     gap: 8px !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
   }
   #prodSummaryRow > div,
-  #prodSummaryRow > [class*="col-"] {
+  #prodSummaryRow > [class*="col-"],
+  .kpi-summary-row > div,
+  .kpi-summary-row > [class*="col-"] {
     width: 100% !important;
     max-width: 100% !important;
     padding: 0 !important;
     margin: 0 !important;
   }
-  #prodMaterialBreakdown {
+  #prodMaterialBreakdown,
+  .material-badges-bar {
     display: grid !important;
     grid-template-columns: repeat(2, 1fr) !important;
     gap: 8px !important;
@@ -361,28 +375,36 @@ h5.text-center i {
 }
 
 @media (max-width: 575.98px) {
-  #prodSummaryRow {
+  #prodSummaryRow,
+  .kpi-summary-row {
     display: grid !important;
     grid-template-columns: repeat(2, 1fr) !important;
     gap: 8px !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
   }
   #prodSummaryRow > div,
-  #prodSummaryRow > [class*="col-"] {
+  #prodSummaryRow > [class*="col-"],
+  .kpi-summary-row > div,
+  .kpi-summary-row > [class*="col-"] {
     width: 100% !important;
     max-width: 100% !important;
     padding: 0 !important;
     margin: 0 !important;
   }
-  #prodSummaryRow > div:last-child {
-    grid-column: 1 / -1; /* CTP Plates spans 2 cols */
+  #prodSummaryRow > div:last-child,
+  .kpi-summary-row > div:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
   }
-  #prodMaterialBreakdown {
+  #prodMaterialBreakdown,
+  .material-badges-bar {
     display: flex !important;
     flex-direction: column !important;
     gap: 6px !important;
     margin-bottom: 14px !important;
   }
-  #prodMaterialBreakdown .badge {
+  #prodMaterialBreakdown .badge,
+  .material-badges-bar .badge {
     width: 100% !important;
     text-align: left !important;
     justify-content: flex-start !important;
@@ -468,8 +490,9 @@ h5.text-center i {
   border: 1.5px solid #14b8a6 !important;
 }
 
-/* Material Badges */
-#prodMaterialBreakdown .badge {
+/* Material Badges (unified across Digital, Offset, Mixed) */
+#prodMaterialBreakdown .badge,
+.material-badges-bar .badge {
   font-size: 0.8rem !important;
   font-weight: 600 !important;
   padding: 8px 10px !important;
@@ -557,6 +580,95 @@ h5.text-center i {
 .badge.bg-success { background: var(--success-gradient) !important; }
 .badge.bg-secondary { background: #64748b !important; }
 .badge.bg-dark { background: #0f172a !important; }
+
+.group-badge {
+  background: #eef2ff;
+  color: #3730a3;
+  border: 1px solid #c7d2fe;
+  font-weight: 600;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.25;
+}
+
+.print-group-filter {
+  font-size: 0.74rem;
+  border-radius: 20px;
+}
+
+.faculty-section-row td,
+.table tbody tr.faculty-section-row td {
+  background-color: #dce6f7 !important;
+  color: #0f172a !important;
+  font-weight: 800;
+  font-size: 0.88rem;
+  padding: 9px 12px !important;
+  border-top: 2px solid #94a3b8 !important;
+  border-bottom: 1.5px solid #cbd5e1 !important;
+  letter-spacing: -0.1px;
+}
+
+.table-hover tbody tr.faculty-section-row:hover td {
+  background-color: #dce6f7 !important;
+}
+
+.faculty-section-meta {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #334155;
+}
+
+.blank-pg-note {
+  font-size: 0.65rem;
+  font-weight: 400;
+  color: #94a3b8;
+  line-height: 1.1;
+  margin-top: 1px;
+}
+
+/* Unified, eye-friendly TOTAL footer rows (Offset & Digital) */
+.table tfoot tr.total-row td,
+#prodDetailFoot tr.total-row td,
+.print-container .table tfoot tr.total-row td {
+  background: #f1f5f9 !important;
+  color: #0f172a !important;
+  font-weight: 800 !important;
+  border-top: 2px solid #94a3b8 !important;
+  border-color: #cbd5e1 !important;
+}
+
+.table tfoot tr.total-row td.total-days-offset,
+#prodDetailFoot tr.total-row td.total-days-offset,
+.print-container .table tfoot tr.total-row td.total-days-offset {
+  background: #dbeafe !important;
+  color: #1d4ed8 !important;
+  font-weight: 800 !important;
+}
+
+.table tfoot tr.total-row td.total-days-digital,
+.print-container .table tfoot tr.total-row td.total-days-digital {
+  background: #dcfce7 !important;
+  color: #15803d !important;
+  font-weight: 800 !important;
+}
+
+/* Unified pill badges for Paper & Material in all tables */
+.mat-pill {
+  background: #f8fafc !important;
+  color: #334155 !important;
+  border: 1px solid #cbd5e1 !important;
+  font-weight: 600;
+}
+
+/* Subtle desktop column labels above book input rows */
+.input-col-headers {
+  padding: 0 12px 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #64748b;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
 
 /* ===== History Panel ===== */
 .history-panel {
