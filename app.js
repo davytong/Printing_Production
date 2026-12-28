@@ -1808,12 +1808,12 @@ function buildPrintPreview() {
                 <th style="color:#dc2626;">Plates</th>
                 <th style="background:#2563eb; color:#fff;">Days</th>
               </tr>
-            </thead>
-            <tbody>`;
+            </thead>`;
     if (booksToDisplay.length === 0) {
-      html += `<tr><td colspan="9" class="text-muted py-2">No books selected</td></tr>`;
+      html += `<tbody><tr><td colspan="9" class="text-muted py-2">No books selected</td></tr></tbody>`;
     } else {
       groupBooksByFaculty(booksToDisplay).forEach((section) => {
+        html += `<tbody class="faculty-group-tbody">`;
         if (section.label) {
           const sectionQty = section.books.reduce((s, b) => s + (b.rawQty || 0), 0);
           html += renderFacultySectionRow(section.label, 9, section.books.length, sectionQty);
@@ -1832,10 +1832,10 @@ function buildPrintPreview() {
               <td style="background:#eff6ff; font-weight:700; color:#2563eb;">${b.days}</td>
             </tr>`;
         });
+        html += `</tbody>`;
       });
     }
     html += `
-            </tbody>
             <tfoot>
               <tr class="total-row">
                 <td colspan="2" class="text-end">TOTAL</td>
@@ -2063,6 +2063,14 @@ $("#doPrint").on("click", function () {
       page-break-after: avoid !important;
       break-after: avoid !important;
     }
+    tbody.faculty-group-tbody {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+    }
+    .print-page-break-before {
+      page-break-before: always !important;
+      break-before: page !important;
+    }
     .card h6 {
       font-size: 15px !important;
       font-weight: 700 !important;
@@ -2250,6 +2258,8 @@ $("#doPrint").on("click", function () {
         }
         return;
       }
+      // Skip spillover auto-zoom when explicit machine page breaks are present
+      if (document.querySelector(".print-page-break-before")) return;
       // If only a small spillover (<= 30% of a page) lands on a new page, shrink slightly to pull it back cleanly
       const pages = h / pageH;
       const whole = Math.floor(pages);
@@ -2342,21 +2352,23 @@ function buildDigitalPrintPreview() {
   if ($("#optMaterials").is(":checked")) html += `<div class="material-badges-row mb-3">${digitalPaperBadges(books)}</div>`;
   if ($("#optBreakdown").is(":checked")) {
     const digCols = costPricingVisible() ? 10 : 9;
-    let digBody = "";
+    let digBodies = "";
     if (!books.length) {
-      digBody = `<tr><td colspan="${digCols}">No books selected</td></tr>`;
+      digBodies = `<tbody><tr><td colspan="${digCols}">No books selected</td></tr></tbody>`;
     } else {
       groupBooksByFaculty(books).forEach((section) => {
+        digBodies += `<tbody class="faculty-group-tbody">`;
         if (section.label) {
           const sectionQty = section.books.reduce((s, b) => s + b.qty, 0);
-          digBody += renderFacultySectionRow(section.label, digCols, section.books.length, sectionQty);
+          digBodies += renderFacultySectionRow(section.label, digCols, section.books.length, sectionQty);
         }
         section.books.forEach((b, i) => {
-          digBody += `<tr><td>${i + 1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td><td><span class="badge mat-pill">${b.paper}</span></td><td><span class="badge mat-pill">${b.material}</span></td><td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td><td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}<td style="background:#f0fdf4;color:#15803d;font-weight:700">${roundUpHalfDay(b.sheets / d.capacity)}</td></tr>`;
+          digBodies += `<tr><td>${i + 1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td><td><span class="badge mat-pill">${b.paper}</span></td><td><span class="badge mat-pill">${b.material}</span></td><td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td><td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}<td style="background:#f0fdf4;color:#15803d;font-weight:700">${roundUpHalfDay(b.sheets / d.capacity)}</td></tr>`;
         });
+        digBodies += `</tbody>`;
       });
     }
-    html += `<div class="card print-flow-card p-3 mb-3 border"><div class="d-flex justify-content-between align-items-center mb-2"><h6 class="fw-bold mb-0"><i class="fa-solid fa-list-check text-success me-1"></i> Job Breakdown</h6><div class="d-flex gap-2 align-items-center"><span class="badge bg-success">${fmtInt(d.capacity)} Sheets/Day</span><span class="badge bg-secondary">${days} Work Days</span><span class="badge bg-success">${d.startDate} → ${schedule.finishDate}</span></div></div><div class="table-responsive" style="overflow:visible;"><table class="table table-bordered text-center align-middle mb-0"><thead><tr style="background:#f0fdf4; color:#1e293b;"><th style="width:40px;">#</th><th class="text-start">Title</th><th>Pg</th><th style="color:#2563eb;">Qty</th><th>Paper</th><th>Mat</th><th>Bind</th><th style="color:#16a34a;">Sheets</th>${costPricingVisible() ? "<th>Price/Book</th>" : ""}<th style="background:#059669; color:#fff;">Days</th></tr></thead><tbody>${digBody}</tbody><tfoot><tr class="total-row"><td colspan="3" class="text-end">TOTAL</td><td>${fmtInt(qty)}</td><td>—</td><td>—</td><td>—</td><td>${fmtInt(sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(cost)}</td>` : ""}<td class="total-days-digital">${days}</td></tr></tfoot></table></div></div>`;
+    html += `<div class="card print-flow-card p-3 mb-3 border"><div class="d-flex justify-content-between align-items-center mb-2"><h6 class="fw-bold mb-0"><i class="fa-solid fa-list-check text-success me-1"></i> Job Breakdown</h6><div class="d-flex gap-2 align-items-center"><span class="badge bg-success">${fmtInt(d.capacity)} Sheets/Day</span><span class="badge bg-secondary">${days} Work Days</span><span class="badge bg-success">${d.startDate} → ${schedule.finishDate}</span></div></div><div class="table-responsive" style="overflow:visible;"><table class="table table-bordered text-center align-middle mb-0"><thead><tr style="background:#f0fdf4; color:#1e293b;"><th style="width:40px;">#</th><th class="text-start">Title</th><th>Pg</th><th style="color:#2563eb;">Qty</th><th>Paper</th><th>Mat</th><th>Bind</th><th style="color:#16a34a;">Sheets</th>${costPricingVisible() ? "<th>Price/Book</th>" : ""}<th style="background:#059669; color:#fff;">Days</th></tr></thead>${digBodies}<tfoot><tr class="total-row"><td colspan="3" class="text-end">TOTAL</td><td>${fmtInt(qty)}</td><td>—</td><td>—</td><td>—</td><td>${fmtInt(sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(cost)}</td>` : ""}<td class="total-days-digital">${days}</td></tr></tfoot></table></div></div>`;
   }
   if ($("#optSignatures").is(":checked")) html += `<div class="print-signature-block"><div class="print-signature-box">Prepared By</div><div class="print-signature-box">Production Mgr</div><div class="print-signature-box">Press Operator</div><div class="print-signature-box">QA / Delivery</div></div>`;
   $("#printArea").html(html + "</div>");
@@ -3006,34 +3018,31 @@ function buildMixedPrintPreview() {
     html += `<div class="prod-summary-grid mb-3">${cards.map(([l, v, c]) => `<div class="summary-box" style="background:#f8fafc;border:2px solid ${c}"><div class="tiny-label" style="color:${c}">${l}</div><h5 class="mb-0 fw-bold" style="color:${c}">${v}</h5></div>`).join("")}</div>`;
   }
 
-  if (showMaterials) {
-    if (selOffset.length) {
-      html += `<div class="material-badges-row mb-2">
-        <span class="badge" style="background:#2563eb !important; color:#fff;">Offset WF: ${fmtInt(d.offMatSheets.WF)} sh (${fmtInt(d.wfPacks)} pk)</span>
-        <span class="badge" style="background:#64748b !important; color:#fff;">Offset MT: ${fmtInt(d.offMatSheets.MT)} sh (${fmtInt(d.mtPacks)} pk)</span>
-        <span class="badge" style="background:#334155 !important; color:#fff;">Offset GL: ${fmtInt(d.offMatSheets.GL)} sh (${fmtInt(d.glPacks)} pk)</span>
-        <span class="badge" style="background:#dc2626 !important; color:#fff;">Offset Cover: ${fmtInt(d.offCoverA3)} A3 (${fmtInt(d.offCoverPacks)} pk)</span>
-      </div>`;
-    }
-    if (selDigital.length) {
-      html += `<div class="material-badges-row mb-3">${digitalPaperBadges(selDigital)}</div>`;
-    }
+  if (showMaterials && selOffset.length) {
+    html += `<div class="material-badges-row mb-2">
+      <span class="badge" style="background:#2563eb !important; color:#fff;">Offset WF: ${fmtInt(d.offMatSheets.WF)} sh (${fmtInt(d.wfPacks)} pk)</span>
+      <span class="badge" style="background:#64748b !important; color:#fff;">Offset MT: ${fmtInt(d.offMatSheets.MT)} sh (${fmtInt(d.mtPacks)} pk)</span>
+      <span class="badge" style="background:#334155 !important; color:#fff;">Offset GL: ${fmtInt(d.offMatSheets.GL)} sh (${fmtInt(d.glPacks)} pk)</span>
+      <span class="badge" style="background:#dc2626 !important; color:#fff;">Offset Cover: ${fmtInt(d.offCoverA3)} A3 (${fmtInt(d.offCoverPacks)} pk)</span>
+    </div>`;
   }
 
   if (showBreakdown && selOffset.length) {
-    let offRows = "";
+    let offBodies = "";
     groupBooksByFaculty(selOffset).forEach((sec) => {
-      if (sec.label) offRows += renderFacultySectionRow(sec.label, 9, sec.books.length, sec.books.reduce((s, b) => s + b.rawQty, 0));
+      offBodies += `<tbody class="faculty-group-tbody">`;
+      if (sec.label) offBodies += renderFacultySectionRow(sec.label, 9, sec.books.length, sec.books.reduce((s, b) => s + b.rawQty, 0));
       sec.books.forEach((b, i) => {
-        offRows += `<tr>
+        offBodies += `<tr>
           <td>${i + 1}</td><td class="text-start fw-semibold">${b.title}</td>
           <td>${b.pages}${b.addedPages ? `<div class="blank-pg-note">+${b.addedPages} blank</div>` : ""}</td>
-          <td style="color:#2563eb;font-weight:700">${b.qty}</td><td><span class="badge bg-light text-dark border">${b.material}</span></td>
+          <td style="color:#2563eb;font-weight:700">${b.qty}</td><td><span class="badge mat-pill">${b.material}</span></td>
           <td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
           <td style="color:#7e22ce;font-weight:700">${b.forms}</td>
           <td style="color:#dc2626">${b.plates}</td><td style="background:#eff6ff;font-weight:700;color:#2563eb">${b.days}</td>
         </tr>`;
       });
+      offBodies += `</tbody>`;
     });
     html += `<div class="card print-flow-card p-3 mb-3 border">
       <div class="d-flex justify-content-between align-items-center mb-2">
@@ -3042,7 +3051,7 @@ function buildMixedPrintPreview() {
       </div>
       <div class="table-responsive" style="overflow:visible;"><table class="table table-bordered text-center align-middle mb-0">
         <thead><tr style="background:#f1f5f9"><th>#</th><th class="text-start">Title</th><th>Final Pg</th><th>Qty</th><th>Mat</th><th>Bind</th><th>Child</th><th>Plates</th><th style="background:#2563eb;color:#fff">Days</th></tr></thead>
-        <tbody>${offRows}</tbody>
+        ${offBodies}
         <tfoot><tr class="total-row"><td colspan="2" class="text-end">OFFSET TOTAL</td><td>—</td><td>${fmtInt(offQty)}</td><td>—</td><td>—</td><td>${fmtInt(offForms)}</td><td>${fmtInt(offPlates)}</td><td class="total-days-offset">${offDays}</td></tr></tfoot>
       </table></div>
     </div>`;
@@ -3058,31 +3067,41 @@ function buildMixedPrintPreview() {
     </div>`;
   }
 
-  if (showBreakdown && selDigital.length) {
-    const digCols = showPrice ? 10 : 9;
-    let digRows = "";
-    groupBooksByFaculty(selDigital).forEach((sec) => {
-      if (sec.label) digRows += renderFacultySectionRow(sec.label, digCols, sec.books.length, sec.books.reduce((s, b) => s + b.qty, 0));
-      sec.books.forEach((b, i) => {
-        digRows += `<tr>
-          <td>${i + 1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td>
-          <td><span class="badge bg-light text-dark border">${b.paper}</span></td><td><span class="badge bg-light text-dark border">${b.rawMaterial}</span></td><td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
-          <td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${showPrice ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}
-          <td style="background:#f0fdf4;color:#15803d;font-weight:700">${b.days}</td>
-        </tr>`;
+  if (selDigital.length && (showMaterials || showBreakdown)) {
+    const digPageBreakClass = selOffset.length ? "print-page-break-before" : "";
+    html += `<div class="${digPageBreakClass}">`;
+    if (showMaterials) {
+      html += `<div class="material-badges-row mb-3">${digitalPaperBadges(selDigital)}</div>`;
+    }
+    if (showBreakdown) {
+      const digCols = showPrice ? 10 : 9;
+      let digBodies = "";
+      groupBooksByFaculty(selDigital).forEach((sec) => {
+        digBodies += `<tbody class="faculty-group-tbody">`;
+        if (sec.label) digBodies += renderFacultySectionRow(sec.label, digCols, sec.books.length, sec.books.reduce((s, b) => s + b.qty, 0));
+        sec.books.forEach((b, i) => {
+          digBodies += `<tr>
+            <td>${i + 1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td>
+            <td><span class="badge mat-pill">${b.paper}</span></td><td><span class="badge mat-pill">${b.rawMaterial}</span></td><td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td>
+            <td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${showPrice ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}
+            <td style="background:#f0fdf4;color:#15803d;font-weight:700">${b.days}</td>
+          </tr>`;
+        });
+        digBodies += `</tbody>`;
       });
-    });
-    html += `<div class="card print-flow-card p-3 mb-3 border">
-      <div class="d-flex justify-content-between align-items-center mb-2">
-        <h6 class="fw-bold mb-0"><i class="fa-solid fa-print text-success me-1"></i> Digital Production Breakdown</h6>
-        <span class="badge bg-success">${digDays} Work Days</span>
-      </div>
-      <div class="table-responsive" style="overflow:visible;"><table class="table table-bordered text-center align-middle mb-0">
-        <thead><tr style="background:#f0fdf4"><th>#</th><th class="text-start">Title</th><th>Pg</th><th style="color:#2563eb;">Qty</th><th>Paper</th><th>Mat</th><th>Bind</th><th style="color:#16a34a;">Sheets</th>${showPrice ? "<th>Price/Book</th>" : ""}<th style="background:#059669;color:#fff">Days</th></tr></thead>
-        <tbody>${digRows}</tbody>
-        <tfoot><tr class="total-row"><td colspan="3" class="text-end">DIGITAL TOTAL</td><td>${fmtInt(digQty)}</td><td>—</td><td>—</td><td>—</td><td>${fmtInt(digSheets)}</td>${showPrice ? `<td>${fmtPrice(digCost)}</td>` : ""}<td class="total-days-digital">${digDays}</td></tr></tfoot>
-      </table></div>
-    </div>`;
+      html += `<div class="card print-flow-card p-3 mb-3 border">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <h6 class="fw-bold mb-0"><i class="fa-solid fa-print text-success me-1"></i> Digital Production Breakdown</h6>
+          <span class="badge bg-success">${digDays} Work Days</span>
+        </div>
+        <div class="table-responsive" style="overflow:visible;"><table class="table table-bordered text-center align-middle mb-0">
+          <thead><tr style="background:#f0fdf4"><th>#</th><th class="text-start">Title</th><th>Pg</th><th style="color:#2563eb;">Qty</th><th>Paper</th><th>Mat</th><th>Bind</th><th style="color:#16a34a;">Sheets</th>${showPrice ? "<th>Price/Book</th>" : ""}<th style="background:#059669;color:#fff">Days</th></tr></thead>
+          ${digBodies}
+          <tfoot><tr class="total-row"><td colspan="3" class="text-end">DIGITAL TOTAL</td><td>${fmtInt(digQty)}</td><td>—</td><td>—</td><td>—</td><td>${fmtInt(digSheets)}</td>${showPrice ? `<td>${fmtPrice(digCost)}</td>` : ""}<td class="total-days-digital">${digDays}</td></tr></tfoot>
+        </table></div>
+      </div>`;
+    }
+    html += `</div>`;
   }
 
   if (showSignatures) {
