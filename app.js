@@ -2140,8 +2140,9 @@ $("#doPrint").on("click", function () {
     .faculty-section-row td {
       background-color: #dce6f7 !important;
       color: #0f172a !important;
-      font-weight: 800 !important;
+      font-weight: 700 !important;
       font-size: 13.5px !important;
+      line-height: 1.6 !important;
       padding: 9px 12px !important;
       border-top: 2px solid #94a3b8 !important;
       border-bottom: 1.5px solid #cbd5e1 !important;

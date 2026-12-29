@@ -6,6 +6,7 @@
 
 :root {
   --font-sans: 'Plus Jakarta Sans', 'Poppins', 'Kantumruy Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --bs-body-font-family: var(--font-sans);
   
   /* Modern Surface & Border Tokens */
   --bg-app: #f8fafc;
@@ -154,8 +155,10 @@ h5.text-center i {
   border: 1.5px solid #cbd5e1;
   background-color: #f8fafc;
   color: #0f172a;
+  font-family: var(--font-sans);
   font-size: 0.85rem;
   font-weight: 500;
+  line-height: 1.6;
   transition: all 0.2s ease;
 }
 
@@ -600,12 +603,13 @@ h5.text-center i {
 .table tbody tr.faculty-section-row td {
   background-color: #dce6f7 !important;
   color: #0f172a !important;
-  font-weight: 800;
-  font-size: 0.88rem;
+  font-weight: 700;
+  font-size: 0.9rem;
+  line-height: 1.6 !important;
   padding: 9px 12px !important;
   border-top: 2px solid #94a3b8 !important;
   border-bottom: 1.5px solid #cbd5e1 !important;
-  letter-spacing: -0.1px;
+  letter-spacing: 0;
 }
 
 .table-hover tbody tr.faculty-section-row:hover td {
