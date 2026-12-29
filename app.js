@@ -59,8 +59,11 @@ function groupBooksByFaculty(books) {
   }
   return sections;
 }
-function renderFacultySectionRow(label, colCount, bookCount, totalQty) {
-  return `<tr class="faculty-section-row"><td colspan="${colCount}" class="text-start"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><span>${sanitize(label)}</span><span class="faculty-section-meta">${bookCount} book${bookCount > 1 ? "s" : ""} · Qty ${fmtInt(totalQty)}</span></div></td></tr>`;
+function renderFacultySectionRow(label, colCount, bookCount, totalQty, totalDays = null) {
+  const daysPart = totalDays !== null && totalDays !== undefined
+    ? ` · <span class="faculty-days-pill">${totalDays} Day${Number(totalDays) === 1 ? "" : "s"}</span>`
+    : "";
+  return `<tr class="faculty-section-row"><td colspan="${colCount}" class="text-start"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><span>${sanitize(label)}</span><span class="faculty-section-meta">${bookCount} book${bookCount > 1 ? "s" : ""} · Qty ${fmtInt(totalQty)}${daysPart}</span></div></td></tr>`;
 }
 function updateGroupDatalist(listId, groups) {
   const el = document.getElementById(listId);
@@ -793,7 +796,9 @@ function calculateCostBooks(saveHistory = false) {
   costSections.forEach((section) => {
     if (section.label) {
       const sectionQty = section.books.reduce((s, b) => s + b.qty, 0);
-      $("#resultBody").append(renderFacultySectionRow(section.label, costColCount, section.books.length, sectionQty));
+      const sectionSheets = section.books.reduce((s, b) => s + b.sheets, 0);
+      const sectionDays = roundUpHalfDay(sectionSheets / getCostCapacity());
+      $("#resultBody").append(renderFacultySectionRow(section.label, costColCount, section.books.length, sectionQty, sectionDays));
     }
     section.books.forEach((b, i) => {
       $(`#costCard${b.idx}`).toggleClass("expensive", b.pricePerBook > 50);
@@ -953,7 +958,9 @@ $("#btnExportExcel").on("click", function () {
   groupBooksByFaculty(bookRows).forEach((section) => {
     if (section.label) {
       const rowIdx = data.length;
-      data.push([section.label]);
+      const sectionSheets = section.books.reduce((s, b) => s + b.sheets, 0);
+      const sectionDays = roundUpHalfDay(sectionSheets / window._costData.capacity);
+      data.push([`${section.label}  (${section.books.length} books · ${sectionDays} Days)`]);
       merges.push({ s: { r: rowIdx, c: 0 }, e: { r: rowIdx, c: colCount - 1 } });
     }
     section.books.forEach((b, i) => {
@@ -1245,9 +1252,11 @@ function runProductionCalc(saveHistory = false) {
   prodSections.forEach((section) => {
     if (section.label) {
       const sectionQty = section.books.reduce((s, b) => s + b.rawQty, 0);
+      const sectionForms = section.books.reduce((s, b) => s + b.rawForms, 0);
+      const sectionDays = roundUpHalfDay(sectionForms / formsPerDay);
       const headerTr = document.createElement("tr");
       headerTr.className = "faculty-section-row";
-      headerTr.innerHTML = `<td colspan="9" class="text-start"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><span>${sanitize(section.label)}</span><span class="faculty-section-meta">${section.books.length} book${section.books.length > 1 ? "s" : ""} · Qty ${fmtInt(sectionQty)}</span></div></td>`;
+      headerTr.innerHTML = `<td colspan="9" class="text-start"><div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><span>${sanitize(section.label)}</span><span class="faculty-section-meta">${section.books.length} book${section.books.length > 1 ? "s" : ""} · Qty ${fmtInt(sectionQty)} · <span class="faculty-days-pill">${sectionDays} Day${sectionDays === 1 ? "" : "s"}</span></span></div></td>`;
       detailTable.appendChild(headerTr);
     }
     section.books.forEach((b, idxInGroup) => {
@@ -1495,7 +1504,9 @@ $("#prodExportExcel").on("click", function () {
   groupBooksByFaculty(d.books).forEach((section) => {
     if (section.label) {
       const rowIdx = data.length;
-      data.push([section.label]);
+      const sectionForms = section.books.reduce((s, b) => s + (b.rawForms || 0), 0);
+      const sectionDays = roundUpHalfDay(sectionForms / (d.formsPerDay || 10));
+      data.push([`${section.label}  (${section.books.length} books · ${sectionDays} Days)`]);
       merges.push({ s: { r: rowIdx, c: 0 }, e: { r: rowIdx, c: 11 } });
     }
     section.books.forEach((b, idxInGroup) => {
@@ -1816,7 +1827,9 @@ function buildPrintPreview() {
         html += `<tbody class="faculty-group-tbody">`;
         if (section.label) {
           const sectionQty = section.books.reduce((s, b) => s + (b.rawQty || 0), 0);
-          html += renderFacultySectionRow(section.label, 9, section.books.length, sectionQty);
+          const sectionForms = section.books.reduce((s, b) => s + (b.rawForms || 0), 0);
+          const sectionDays = roundUpHalfDay(sectionForms / (d.formsPerDay || 10));
+          html += renderFacultySectionRow(section.label, 9, section.books.length, sectionQty, sectionDays);
         }
         section.books.forEach((b, idxInGroup) => {
           html += `
@@ -1918,7 +1931,7 @@ $("#doPrint").on("click", function () {
 <head>
   <meta charset="UTF-8">
   <title>Production Job Ticket</title>
-  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@300;400;500;600;700&family=Poppins:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css" rel="stylesheet">
   <style>
@@ -1933,7 +1946,7 @@ $("#doPrint").on("click", function () {
       box-sizing: border-box;
     }
     body {
-      font-family: 'Poppins', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-family: 'Poppins', 'Kantumruy Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       background: #fff;
       color: #0f172a;
       margin: 0;
@@ -2137,6 +2150,10 @@ $("#doPrint").on("click", function () {
       font-size: 11.5px !important;
       font-weight: 600 !important;
       color: #334155 !important;
+    }
+    .faculty-days-pill {
+      color: #1d4ed8 !important;
+      font-weight: 800 !important;
     }
     .blank-pg-note {
       font-size: 9px !important;
@@ -2360,7 +2377,9 @@ function buildDigitalPrintPreview() {
         digBodies += `<tbody class="faculty-group-tbody">`;
         if (section.label) {
           const sectionQty = section.books.reduce((s, b) => s + b.qty, 0);
-          digBodies += renderFacultySectionRow(section.label, digCols, section.books.length, sectionQty);
+          const sectionSheets = section.books.reduce((s, b) => s + b.sheets, 0);
+          const sectionDays = roundUpHalfDay(sectionSheets / d.capacity);
+          digBodies += renderFacultySectionRow(section.label, digCols, section.books.length, sectionQty, sectionDays);
         }
         section.books.forEach((b, i) => {
           digBodies += `<tr><td>${i + 1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td><td><span class="badge mat-pill">${b.paper}</span></td><td><span class="badge mat-pill">${b.material}</span></td><td><span class="badge ${b.binding === "Perfect" ? "bg-primary" : "bg-info"}">${b.binding}</span></td><td style="color:#16a34a;font-weight:700">${fmtInt(b.sheets)}</td>${costPricingVisible() ? `<td>${fmtPrice(b.pricePerBook)}</td>` : ""}<td style="background:#f0fdf4;color:#15803d;font-weight:700">${roundUpHalfDay(b.sheets / d.capacity)}</td></tr>`;
@@ -2702,7 +2721,9 @@ function runMixedCalc(saveHistory = false) {
     groupBooksByFaculty(offsetBooks).forEach((section) => {
       if (section.label) {
         const sQty = section.books.reduce((s, b) => s + b.rawQty, 0);
-        offHtml += renderFacultySectionRow(section.label, 9, section.books.length, sQty);
+        const sForms = section.books.reduce((s, b) => s + b.rawForms, 0);
+        const sDays = roundUpHalfDay(sForms / formsPerDay);
+        offHtml += renderFacultySectionRow(section.label, 9, section.books.length, sQty, sDays);
       }
       section.books.forEach((b, i) => {
         offHtml += `<tr>
@@ -2749,7 +2770,9 @@ function runMixedCalc(saveHistory = false) {
     groupBooksByFaculty(digitalBooks).forEach((section) => {
       if (section.label) {
         const sQty = section.books.reduce((s, b) => s + b.qty, 0);
-        digHtml += renderFacultySectionRow(section.label, digColCount, section.books.length, sQty);
+        const sSheets = section.books.reduce((s, b) => s + b.sheets, 0);
+        const sDays = roundUpHalfDay(sSheets / digitalCap);
+        digHtml += renderFacultySectionRow(section.label, digColCount, section.books.length, sQty, sDays);
       }
       section.books.forEach((b, i) => {
         digHtml += `<tr>
@@ -2891,7 +2914,9 @@ $("#mixedExportExcel").on("click", function () {
     groupBooksByFaculty(d.offsetBooks).forEach((sec) => {
       if (sec.label) {
         const r = rows.length;
-        rows.push([sec.label]);
+        const sForms = sec.books.reduce((s, b) => s + (b.rawForms || 0), 0);
+        const sDays = roundUpHalfDay(sForms / d.formsPerDay);
+        rows.push([`${sec.label}  (${sec.books.length} books · ${sDays} Days)`]);
         merges.push({ s: { r, c: 0 }, e: { r, c: 11 } });
       }
       sec.books.forEach((b, i) => rows.push([i + 1, b.title, b.pages, b.qty, b.material, b.binding, b.forms, b.a2, b.plates, b.days, b.originalPages, b.addedPages]));
@@ -2920,7 +2945,9 @@ $("#mixedExportExcel").on("click", function () {
     groupBooksByFaculty(d.digitalBooks).forEach((sec) => {
       if (sec.label) {
         const r = rows.length;
-        rows.push([sec.label]);
+        const sSheets = sec.books.reduce((s, b) => s + b.sheets, 0);
+        const sDays = roundUpHalfDay(sSheets / d.digitalCap);
+        rows.push([`${sec.label}  (${sec.books.length} books · ${sDays} Days)`]);
         merges.push({ s: { r, c: 0 }, e: { r, c: colCount - 1 } });
       }
       sec.books.forEach((b, i) => rows.push(showPrice
@@ -3031,7 +3058,12 @@ function buildMixedPrintPreview() {
     let offBodies = "";
     groupBooksByFaculty(selOffset).forEach((sec) => {
       offBodies += `<tbody class="faculty-group-tbody">`;
-      if (sec.label) offBodies += renderFacultySectionRow(sec.label, 9, sec.books.length, sec.books.reduce((s, b) => s + b.rawQty, 0));
+      if (sec.label) {
+        const sQty = sec.books.reduce((s, b) => s + b.rawQty, 0);
+        const sForms = sec.books.reduce((s, b) => s + b.rawForms, 0);
+        const sDays = roundUpHalfDay(sForms / d.formsPerDay);
+        offBodies += renderFacultySectionRow(sec.label, 9, sec.books.length, sQty, sDays);
+      }
       sec.books.forEach((b, i) => {
         offBodies += `<tr>
           <td>${i + 1}</td><td class="text-start fw-semibold">${b.title}</td>
@@ -3078,7 +3110,12 @@ function buildMixedPrintPreview() {
       let digBodies = "";
       groupBooksByFaculty(selDigital).forEach((sec) => {
         digBodies += `<tbody class="faculty-group-tbody">`;
-        if (sec.label) digBodies += renderFacultySectionRow(sec.label, digCols, sec.books.length, sec.books.reduce((s, b) => s + b.qty, 0));
+        if (sec.label) {
+          const sQty = sec.books.reduce((s, b) => s + b.qty, 0);
+          const sSheets = sec.books.reduce((s, b) => s + b.sheets, 0);
+          const sDays = roundUpHalfDay(sSheets / d.digitalCap);
+          digBodies += renderFacultySectionRow(sec.label, digCols, sec.books.length, sQty, sDays);
+        }
         sec.books.forEach((b, i) => {
           digBodies += `<tr>
             <td>${i + 1}</td><td class="text-start fw-semibold">${sanitize(b.title)}</td><td>${b.pages}</td><td style="color:#2563eb;font-weight:700">${fmtInt(b.qty)}</td>
